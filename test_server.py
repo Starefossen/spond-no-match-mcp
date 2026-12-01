@@ -854,7 +854,7 @@ class TestFamilyDigest:
         result = await handle_tool_call(fresh, "get_family_digest", {})
         assert "Nordvik" in result.split("ny avstemning")[0].rsplit("\n\n", 1)[-1]
         assert "ny avstemning fra Trener Hansen: Avstemning: Hvilken dag" in result
-        assert "purring på svar i Nordvik skole kull 2014 av Trener Hansen om «Avstemning:" in result
+        assert "purring om «Avstemning: Hvilken dag" in result and "i Nordvik skole kull 2014" in result
         assert "poll_vote" not in result
 
     async def test_new_comments_even_on_old_posts(self, fresh):
@@ -875,7 +875,7 @@ class TestFamilyDigest:
         assert "Svarfrist" in result or "mangler svar" in result or "besvart" in result
 
     async def test_grouped_newest_first(self, fresh):
-        result = await handle_tool_call(fresh, "get_family_digest", {})
+        result = (await handle_tool_call(fresh, "get_family_digest", {})).split("Nytt i Spond", 1)[1]
         assert result.index("Fjordvik FK G2013:") < result.index("Nordvik")
 
     async def test_failed_fetch_is_visible(self, fresh):
@@ -979,6 +979,50 @@ class TestFamilyDigest:
         fresh._client.get_messages.return_value = [{**conftest.MOCK_CHATS[0], "newestTimestamp": _ago(1)}]
         result = await handle_tool_call(fresh, "get_family_digest", {})
         assert "CHAT_DM" not in result and "Kan du kjøre?" not in result
+
+    def _svar(self, fresh):
+        open_poll = {
+            **POLL,
+            "timestamp": _ago(300),
+            "poll": {
+                **POLL["poll"],
+                "expired": False,
+                "behalfOfIds": ["MEMBER_OLIVER"],
+                "options": [{"id": "O1", "text": "Ja", "votes": ["OTHER"]}],
+            },
+        }
+        voted = {
+            **open_poll,
+            "id": "POLL_VOTED",
+            "poll": {
+                **open_poll["poll"],
+                "question": "Allerede stemt",
+                "options": [{"id": "O1", "text": "Ja", "votes": ["MEMBER_OLIVER"]}],
+            },
+        }
+        fresh.mock_posts = [open_poll, voted]
+        return fresh
+
+    async def test_svar_trengs_open_poll_first(self, fresh):
+        result = await handle_tool_call(self._svar(fresh), "get_family_digest", {})
+        head = result.split("Svar trengs:", 1)[1].split("\n\n", 1)[0]
+        assert result.index("Svar trengs:") < result.index("Nytt i Spond")
+        assert "avstemning «Hvilken dag passer juleavslutning?» (mangler stemme fra Oliver Nordmann) i Nordvik" in head
+        assert "svarfrist fredag 04.12 kl. 21:00" in head and "[post_id: POLL_1]" in head
+        assert "Allerede stemt" not in head
+
+    async def test_svar_trengs_invite_and_dedup(self, fresh):
+        result = await handle_tool_call(self._svar(fresh), "get_family_digest", {})
+        head = result.split("Svar trengs:", 1)[1].split("\n\n", 1)[0]
+        assert head.count("[post_id: POLL_1]") == 1
+        assert "mangler svar fra" in head and "[event_id:" in head
+        assert "svarfrist" in head
+
+    async def test_svar_trengs_reminder(self, fresh):
+        fresh.mock_posts = []
+        result = await handle_tool_call(fresh, "get_family_digest", {})
+        head = result.split("Svar trengs:", 1)[1].split("\n\n", 1)[0]
+        assert "purring" in head and "[post_id: POLL_1]" in head
 
     async def test_nothing_new(self, service):
         service._client.get_messages.return_value = []

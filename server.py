@@ -693,7 +693,8 @@ TOOLS = [
     {
         "name": "get_family_digest",
         "description": (
-            "Alt nytt i Spond for familien i ett kall: nye innlegg og avstemninger med hele teksten, "
+            "Alt nytt i Spond for familien i ett kall. Starter med «Svar trengs»: åpne avstemninger uten stemme, "
+            "ubesvarte invitasjoner og purringer, med svarfrist. Så nye innlegg og avstemninger med hele teksten, "
             "nye kommentarer, nye chatmeldinger, endrede, avlyste og nye aktiviteter, purringer og "
             "aktiviteter som mangler svar. Gruppert per gruppe, nyeste først, én linje per ting med id. "
             "Det som ikke kunne hentes, står som «Kunne ikke hente …». Markerer ingenting som lest."
@@ -1172,6 +1173,57 @@ async def handle_get_family_digest(service: SpondService, since_hours: int = 24)
     posts = await attempt("innlegg", service.get_posts(max_posts=50))
     post_titles = {p.get("id"): truncate(" ".join(filter(None, post_text(p))), 40) for p in posts or []}
     post_ids = set(post_titles)
+    # Svar trengs: target id -> (deadline or None, line); first source wins, so each target shows once.
+    needs: dict[str, tuple[datetime | None, str]] = {}
+
+    def need(target: str, deadline: datetime | None, what: str, group: str, ref: str) -> None:
+        if target in needs:
+            return
+        due = (
+            f", svarfrist {norwegian_weekday(deadline.weekday())} {deadline.strftime('%d.%m kl. %H:%M')}"
+            if deadline
+            else ""
+        )
+        needs[target] = (deadline, f"{what}{f' i {group}' if group else ''}{due} [{ref}: {target}]")
+
+    closed_polls = set()
+    for post in posts or []:
+        poll = post.get("poll")
+        if not poll:
+            continue
+        voters = {v for o in poll.get("options") or [] for v in o.get("votes") or []} | set(
+            poll.get("blankVotes") or []
+        )
+        mine = set(poll.get("behalfOfIds") or [])
+        if poll.get("expired") or (mine and mine <= voters):
+            closed_polls.add(post.get("id"))
+            continue
+        if not mine:
+            continue
+        who = ", ".join(sorted(people.get(m, family.get(m, "?")) for m in mine - voters))
+        need(
+            post.get("id", ""),
+            parse_timestamp(poll.get("dueBy", "")),
+            f"avstemning «{oneline(poll.get('question'))}» (mangler stemme fra {who})",
+            group_map.get(post.get("groupId", ""), ""),
+            "post_id",
+        )
+
+    for event in await attempt("kommende aktiviteter", service.get_events(days=14)) or []:
+        missing = sorted(
+            n for m, n in family.items() if m in set((event.get("responses") or {}).get("unansweredIds", []))
+        )
+        if missing and not event.get("cancelled"):
+            start = parse_timestamp(event.get("startTimestamp", ""))
+            when_txt = f" {norwegian_weekday(start.weekday())} {start.strftime('%d.%m')}" if start else ""
+            group = group_map.get(((event.get("recipients") or {}).get("group") or {}).get("id", ""), "")
+            need(
+                event.get("id", ""),
+                parse_timestamp(event.get("rsvpDate", "")),
+                f"invitasjon «{oneline(event.get('heading'))}»{when_txt}: mangler svar fra {', '.join(missing)}",
+                group,
+                "event_id",
+            )
     for post in posts or []:
         pid, group = post.get("id", ""), group_map.get(post.get("groupId", ""), "")
         title, body = post_text(post)
@@ -1260,9 +1312,13 @@ async def handle_get_family_digest(service: SpondService, since_hours: int = 24)
                 if text := oneline((act.get("comment") or {}).get("text")):
                     label += f" «{cut(text, DIGEST_TEXT_LIMIT, f'get_event_details(event_id={event_id})')}»"
                 add(group, dt, f"{label}: {event_line(event, family)} [event_id: {event_id}]")
-        elif kind == "nag" or (
-            kind in ("comment", "post_comment") and (act.get("post") or {}).get("id") not in post_ids
-        ):
+        elif kind == "nag":
+            post_id, nag_event = (act.get("post") or {}).get("id"), (act.get("spond") or {}).get("id")
+            if post_id and post_id not in closed_polls:
+                need(post_id, None, f"purring om «{post_titles.get(post_id) or 'innlegg'}»", group, "post_id")
+            elif nag_event:
+                need(nag_event, None, "purring på svar om en aktivitet", group, "event_id")
+        elif kind in ("comment", "post_comment") and (act.get("post") or {}).get("id") not in post_ids:
             line = format_activity(act, group_map, people).split("] ", 1)[1]
             if about := post_titles.get((act.get("post") or {}).get("id")):
                 line = line.replace(" [post_id:", f" om «{about}» [post_id:", 1)
@@ -1272,17 +1328,16 @@ async def handle_get_family_digest(service: SpondService, since_hours: int = 24)
     if activities and not reached_cutoff and len(activities) >= 100:
         failures.append("Kunne ikke hente eldre varsler i tidsvinduet (Spond gir de 100 nyeste).")
 
-    unanswered = await attempt("svarstatus", handle_get_attendance(service, days=14))
-
-    lines = [f"Nytt i Spond siste {since_hours} t (gruppert per gruppe, nyeste først):", *failures]
+    far = datetime.max.replace(tzinfo=UTC)
+    lines = ["Svar trengs:"]
+    lines += [f"- {line}" for _, line in sorted(needs.values(), key=lambda n: n[0] or far)] or ["- ingenting"]
+    lines += ["", f"Nytt i Spond siste {since_hours} t (gruppert per gruppe, nyeste først):", *failures]
     order = sorted(groups.items(), key=lambda kv: max(dt for dt, _ in kv[1]), reverse=True)
     for group, items in order:
         lines.append(f"\n{group}:")
         lines.extend(f"- {line}" for _, line in sorted(items, key=lambda i: i[0], reverse=True))
     if not groups:
         lines.append("Ingen nye innlegg, kommentarer, chatmeldinger eller aktivitetsendringer.")
-    if unanswered:
-        lines.append(f"\n{unanswered}")
     return "\n".join(lines)
 
 

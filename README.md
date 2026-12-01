@@ -22,7 +22,7 @@ An [MCP](https://modelcontextprotocol.io/) server for managing kids' sports acti
 | `respond_to_event`    | Accept or decline an event for a family member                  |
 | `search_events`       | Search upcoming events by text in title or description          |
 | `get_updates`         | What's new (the app's notification feed): posts, comments, mentions, event changes; filter by group and `since_hours` |
-| `get_family_digest`   | Everything new for the family since `since_hours` (default 24): full post and poll bodies (capped 1500 chars), new comments, new chat messages, event changes, reminders, missing replies; grouped by group, newest first; fetch failures show as «Kunne ikke hente …» |
+| `get_family_digest`   | Everything new for the family since `since_hours` (default 24): first «Svar trengs» (open polls not voted in, unanswered invites, reminders, with deadline), then full post and poll bodies (capped 1500 chars), new comments, new chat messages, event changes, reminders, missing replies; grouped by group, newest first; fetch failures show as «Kunne ikke hente …» |
 | `get_posts`           | Group wall posts and polls with comment counts (all groups, filtered locally) |
 | `get_post_comments`   | One post with all comments and replies                          |
 | `get_chats`           | Recent chats (DM, group, club) with last message and unread flag |
