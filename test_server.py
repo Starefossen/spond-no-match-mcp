@@ -774,6 +774,14 @@ class TestEventDetails:
         service._client.get_event.assert_not_awaited()
 
 
+async def _resolve(path, acts):
+    if path == "activities":
+        return acts
+    if path == "posts/":
+        return []
+    raise RuntimeError("404")
+
+
 class TestFamilyDigest:
     @pytest.fixture
     def fresh(self, service):
@@ -789,7 +797,11 @@ class TestFamilyDigest:
             {**POLL, "timestamp": _ago(3)},
         ]
         service._client.get_messages.return_value = [
-            {**conftest.MOCK_CHATS[0], "newestTimestamp": _ago(1)},
+            {
+                **conftest.MOCK_CHATS[0],
+                "newestTimestamp": _ago(1),
+                "participants": ["PROFILE_COACH", "MEMBER_PARENT", "MEMBER_EMMA"],
+            },
             {**conftest.MOCK_CHATS[1], "newestTimestamp": _ago(500)},
         ]
         msgs = [{**m, "timestamp": _ago(4 - m["msgNum"])} for m in conftest.MOCK_MESSAGES]
@@ -871,6 +883,102 @@ class TestFamilyDigest:
         result = await handle_tool_call(fresh, "get_family_digest", {})
         assert "Kunne ikke hente chatter (RuntimeError)." in result
         assert "Ta med pepperkaker" in result
+
+    async def test_unauthorized_is_reraised(self, fresh):
+        base = fresh._api_get.side_effect
+
+        async def api_get(path, params=None, chat=False):
+            if path == "activities":
+                raise server.Unauthorized
+            return await base(path, params, chat)
+
+        fresh._api_get.side_effect = api_get
+        with pytest.raises(server.Unauthorized):
+            await handle_tool_call(fresh, "get_family_digest", {})
+
+    async def test_event_comment_and_description(self, fresh):
+        acts = await fresh._api_get("activities")
+        acts.insert(
+            0,
+            {
+                "type": "update_spond_comment",
+                "timestamp": _ago(0.5),
+                "spond": {"id": "EVT_CANCELLED"},
+                "comment": {"text": "Husk refleksvest"},
+                "group": {"id": "GROUP_FJORDVIK"},
+            },
+        )
+        acts[1] = {**acts[1], "type": "update_event"}
+        fresh._api_get.side_effect = None
+        base_detail = {**conftest.MOCK_EVENT_CANCELLED, "description": "Ny tid. " + "y" * 600}
+
+        async def api_get(path, params=None, chat=False):
+            if path == "activities":
+                return acts
+            if path.startswith("sponds/EVT_CANCELLED"):
+                return base_detail
+            raise RuntimeError("404")
+
+        fresh._api_get.side_effect = api_get
+        result = await handle_tool_call(fresh, "get_family_digest", {})
+        assert "Husk refleksvest" in result
+        assert "Ny tid." in result and "get_event_details(event_id=EVT_CANCELLED)" in result
+
+    async def test_chat_cap_line(self, fresh):
+        many = [{**conftest.MOCK_CHATS[1], "id": f"C{i}", "newestTimestamp": _ago(500)} for i in range(20)]
+        fresh._client.get_messages.return_value = many
+        assert "flere chatter kan finnes" in await handle_tool_call(fresh, "get_family_digest", {})
+
+    async def test_post_cap_line(self, fresh):
+        fresh.mock_posts = [{**MOCK_POSTS[1], "id": f"P{i}", "timestamp": _ago(1)} for i in range(50)]
+        assert "Spond gir de 50 nyeste" in await handle_tool_call(fresh, "get_family_digest", {})
+
+    async def test_notification_cap_line(self, fresh):
+        acts = [{"type": "post_poll_vote", "timestamp": _ago(1), "post": {"id": "X"}} for _ in range(100)]
+
+        async def api_get(path, params=None, chat=False):
+            return await _resolve(path, acts)
+
+        fresh._api_get.side_effect = api_get
+        assert "Spond gir de 100 nyeste" in await handle_tool_call(fresh, "get_family_digest", {})
+
+    async def test_chat_older_new_messages_line(self, fresh):
+        msgs = [{"msgNum": i, "user": "PROFILE_COACH", "text": f"m{i}", "timestamp": _ago(8 - i)} for i in range(1, 8)]
+        base = fresh._api_get.side_effect
+
+        async def api_get(path, params=None, chat=False):
+            if path == "chats/CHAT_DM/messages":
+                return msgs
+            return await base(path, params, chat)
+
+        fresh._api_get.side_effect = api_get
+        assert "2 eldre nye meldinger" in await handle_tool_call(fresh, "get_family_digest", {})
+
+    async def test_since_hours_clamped(self, fresh):
+        assert "siste 1 t" in await handle_tool_call(fresh, "get_family_digest", {"since_hours": 0})
+        assert "siste 336 t" in await handle_tool_call(fresh, "get_family_digest", {"since_hours": 9999})
+
+    async def test_bad_timestamp_skipped_not_stopping(self, fresh):
+        acts = [
+            {"type": "update_event", "timestamp": "", "spond": {"id": "EVT_X"}},
+            {"type": "update_event", "timestamp": _ago(1), "spond": {"id": "EVT_CANCELLED"}},
+        ]
+        base = fresh._api_get.side_effect
+
+        async def api_get(path, params=None, chat=False):
+            if path == "activities":
+                return acts
+            return await base(path, params, chat)
+
+        fresh._api_get.side_effect = api_get
+        result = await handle_tool_call(fresh, "get_family_digest", {})
+        assert "[event_id: EVT_CANCELLED]" in result
+        assert "uten tidspunkt" in result
+
+    async def test_private_chats_left_out(self, fresh):
+        fresh._client.get_messages.return_value = [{**conftest.MOCK_CHATS[0], "newestTimestamp": _ago(1)}]
+        result = await handle_tool_call(fresh, "get_family_digest", {})
+        assert "CHAT_DM" not in result and "Kan du kjøre?" not in result
 
     async def test_nothing_new(self, service):
         service._client.get_messages.return_value = []

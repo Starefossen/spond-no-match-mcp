@@ -22,14 +22,10 @@ from starlette.responses import JSONResponse, PlainTextResponse, Response
 from starlette.routing import Mount, Route
 
 import mcpauth
-from server import TOOLS, SpondService, ToolError, handle_tool_call, kid_events, kid_trainings
+from server import TOOLS, SpondService, ToolError, Unauthorized, handle_tool_call, kid_events, kid_trainings
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 logger = logging.getLogger("spond-mcp")
-
-
-class Unauthorized(Exception):
-    pass
 
 
 async def _raise_on_401(resp: aiohttp.ClientResponse) -> None:

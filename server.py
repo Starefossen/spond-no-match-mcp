@@ -17,6 +17,10 @@ WEEKDAYS_NO = ["mandag", "tirsdag", "onsdag", "torsdag", "fredag", "lørdag", "s
 LOCAL_TZ = ZoneInfo("Europe/Oslo")
 
 
+class Unauthorized(Exception):
+    """Spond answered 401; SpondAuth.run logs in again and retries."""
+
+
 class ToolError(Exception):
     """A tool failure the caller should see as isError=true; the message is shown after scrubbing.
 
@@ -1132,7 +1136,10 @@ DIGEST_EVENT_KINDS = ("schedule_event", "update_event", "cancel_event", "invite_
 
 
 def event_line(event: dict, family: dict[str, str]) -> str:
-    return " · ".join(format_event_summary({**event, "description": ""}, family).splitlines())
+    line = " · ".join(format_event_summary({**event, "description": ""}, family).splitlines())
+    if desc := oneline(event.get("description")):
+        line += " · " + cut(desc, DIGEST_TEXT_LIMIT, f"get_event_details(event_id={event.get('id', '')})")
+    return line
 
 
 async def handle_get_family_digest(service: SpondService, since_hours: int = 24) -> str:
@@ -1151,6 +1158,8 @@ async def handle_get_family_digest(service: SpondService, since_hours: int = 24)
     async def attempt(what: str, call):
         try:
             return await call
+        except Unauthorized:
+            raise
         except Exception as e:
             logger.warning("get_family_digest: %s failed: %s", what.split(" ")[0], type(e).__name__)
             failures.append(f"Kunne ikke hente {what} ({type(e).__name__}).")
@@ -1189,8 +1198,16 @@ async def handle_get_family_digest(service: SpondService, since_hours: int = 24)
     if posts and len(posts) >= 50 and when(posts[-1].get("timestamp")):
         failures.append("Kunne ikke hente alle innlegg i tidsvinduet (Spond gir de 50 nyeste); bruk get_posts.")
 
-    for chat in await attempt("chatter", service.get_chats(max_chats=20)) or []:
+    chats = await attempt("chatter", service.get_chats(max_chats=20)) or []
+    if len(chats) >= 20:
+        failures.append(
+            "Kunne ikke hente alle chatter: flere chatter kan finnes (Spond gir de 20 nyeste); bruk get_chats."
+        )
+    for chat in chats:
         cid = chat.get("id", "")
+        # Hans 2026-12-01 (RFC-030): group chats only; one-to-one chats stay out of the family digest.
+        if chat.get("type") not in ("GROUP", "CLUB_MESSAGE") and len(chat.get("participants") or []) <= 2:
+            continue
         if not when(chat.get("newestTimestamp") or (chat.get("message") or {}).get("timestamp")):
             continue
         title = chat_title(chat, people)
@@ -1219,7 +1236,12 @@ async def handle_get_family_digest(service: SpondService, since_hours: int = 24)
     activities = await attempt("varsler (aktiviteter og purringer)", service.get_activities(100))
     seen_events: set[str] = set()
     reached_cutoff = False
+    undated = 0
     for act in activities or []:
+        raw = parse_timestamp(act.get("timestamp") or "")
+        if raw is None:
+            undated += 1
+            continue
         dt = when(act.get("timestamp"))
         if not dt:
             reached_cutoff = True
@@ -1228,12 +1250,15 @@ async def handle_get_family_digest(service: SpondService, since_hours: int = 24)
         group = (act.get("group") or {}).get("name") or group_map.get((act.get("group") or {}).get("id", ""), "")
         event_id = (act.get("spond") or {}).get("id", "")
         if kind in DIGEST_EVENT_KINDS and event_id:
-            if event_id in seen_events:
+            seen_key = f"{event_id}:{(act.get('comment') or {}).get('text') or ''}"
+            if seen_key in seen_events:
                 continue
-            seen_events.add(event_id)
+            seen_events.add(seen_key)
             event = await attempt(f"aktiviteten {event_id}", service.get_event(event_id))
             if event:
                 label = "AVLYST" if event.get("cancelled") else ACTIVITY_LABELS.get(kind, kind)
+                if text := oneline((act.get("comment") or {}).get("text")):
+                    label += f" «{cut(text, DIGEST_TEXT_LIMIT, f'get_event_details(event_id={event_id})')}»"
                 add(group, dt, f"{label}: {event_line(event, family)} [event_id: {event_id}]")
         elif kind == "nag" or (
             kind in ("comment", "post_comment") and (act.get("post") or {}).get("id") not in post_ids
@@ -1242,6 +1267,8 @@ async def handle_get_family_digest(service: SpondService, since_hours: int = 24)
             if about := post_titles.get((act.get("post") or {}).get("id")):
                 line = line.replace(" [post_id:", f" om «{about}» [post_id:", 1)
             add(group, dt, line)
+    if undated:
+        failures.append(f"Kunne ikke lese {undated} varsel uten tidspunkt; se Spond-appen.")
     if activities and not reached_cutoff and len(activities) >= 100:
         failures.append("Kunne ikke hente eldre varsler i tidsvinduet (Spond gir de 100 nyeste).")
 
