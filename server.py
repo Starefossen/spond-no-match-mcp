@@ -152,6 +152,11 @@ class SpondService:
         )
         return result
 
+    async def vote_poll(self, post_id: str, option_id: str, member_id: str) -> None:
+        # shortcut: Spond's vote endpoint is not in the spond library (1.2.1) or any public client, and
+        # was not captured without casting a real vote; refuse until it is (home-cuj1).
+        raise ToolError("Jeg kan ikke stemme i Spond ennå. Bruk Spond-appen.")
+
     async def find_member_id(self, kid_name: str) -> str | None:
         family = await self.resolve_family_members()
         for member_id, name in family.items():
@@ -616,6 +621,24 @@ TOOLS = [
                     "default": 0,
                 },
             },
+        },
+    },
+    {
+        "name": "vote_poll",
+        "description": (
+            "Stem i en åpen Spond-avstemning for et barn, på vegne av en forelder. "
+            "Bare når en forelder ber om det; aldri på eget initiativ og aldri for et barn. "
+            "poll_id er post_id fra «Svar trengs» i get_family_digest. "
+            "Svaret er setningen du gir videre."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "poll_id": {"type": "string", "description": "Avstemningens post_id"},
+                "option": {"type": "string", "description": "Svaralternativet: eksakt tekst eller nummer (1, 2, ...)"},
+                "member": {"type": "string", "description": "Barnets navn"},
+            },
+            "required": ["poll_id", "option", "member"],
         },
     },
     {
@@ -1486,6 +1509,42 @@ async def handle_get_attachment(service: SpondService, attachment_id: str) -> st
     return f"{header}\n\n{text}"
 
 
+def option_list(options: list[dict]) -> str:
+    return "Alternativer: " + "; ".join(f"{i}. {oneline(o.get('text'))}" for i, o in enumerate(options, 1))
+
+
+async def handle_vote_poll(service: SpondService, poll_id: str, option: str, member: str) -> str:
+    polls = await service._api_get("posts/", {"type": "POLL", "max": "50"}) or []
+    post = next((p for p in polls if p.get("id") == poll_id and p.get("poll")), None)
+    if not post:
+        raise ToolError("Fant ikke avstemningen. Bruk post_id fra «Svar trengs».")
+    poll = post["poll"]
+    question = oneline(poll.get("question"))
+    due = parse_timestamp(poll.get("dueBy") or "")
+    if poll.get("expired") or (due and due < datetime.now(UTC)):
+        raise ToolError(f"Avstemningen «{question}» er stengt.")
+    member_id = await service.find_member_id(member)
+    if not member_id or member_id not in (poll.get("behalfOfIds") or []):
+        raise ToolError(f"{member} kan ikke stemme i «{question}».")
+    options = poll.get("options") or []
+    wanted = option.strip()
+    if wanted.isdigit() and 1 <= int(wanted) <= len(options):
+        hits = [options[int(wanted) - 1]]
+    else:
+        hits = [o for o in options if oneline(o.get("text")).casefold() == wanted.casefold()]
+    if len(hits) != 1:
+        why = "flere alternativer heter det" if hits else "fant ikke det alternativet"
+        raise ToolError(f"Kunne ikke stemme: {why}. {option_list(options)}")
+    chosen, text = hits[0], oneline(hits[0].get("text"))
+    done = f"Stemte «{text}» for {member} i «{question}»"
+    if member_id in {voter_id(v) for v in chosen.get("votes") or []}:
+        return done + " (stemmen var allerede registrert)."
+    await service.vote_poll(poll_id, chosen.get("id", ""), member_id)
+    service.clear_cache()
+    logger.info("vote_poll: member %s voted on post %s", member_id, poll_id)
+    return done + "."
+
+
 async def handle_tool_call(service: SpondService, name: str, arguments: dict | None) -> str:
     args = arguments or {}
 
@@ -1524,6 +1583,11 @@ async def handle_tool_call(service: SpondService, name: str, arguments: dict | N
             accept=accept,
             decline_message=args.get("decline_message", ""),
         )
+    elif name == "vote_poll":
+        poll_id, option, member = (str(args.get(k) or "") for k in ("poll_id", "option", "member"))
+        if not poll_id or not option or not member:
+            raise ToolError("poll_id, option og member er påkrevd.")
+        return await handle_vote_poll(service, poll_id, option, member)
     elif name == "search_events":
         query = args.get("query", "")
         if not query:

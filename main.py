@@ -21,6 +21,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, PlainTextResponse, Response
 from starlette.routing import Mount, Route
 
+import attest
 import mcpauth
 from server import TOOLS, SpondService, ToolError, Unauthorized, handle_tool_call, kid_events, kid_trainings
 
@@ -130,7 +131,11 @@ async def list_tools() -> list[Tool]:
     return [Tool(**t) for t in TOOLS]
 
 
-WRITE_TOOLS = frozenset({"respond_to_event"})
+WRITE_TOOLS = frozenset({"respond_to_event", "vote_poll"})
+# RFC-028: tools only an attested parent in a 1:1 chat may call.
+PARENT_TOOLS = frozenset({"vote_poll"})
+verifier = attest.Verifier(os.environ.get("ATTEST_KEYS", ""))
+parents = attest.parent_handles(os.environ.get("CONTACTS_JSON", ""))
 audit = logging.getLogger("spond-mcp.audit")
 
 
@@ -215,10 +220,24 @@ def tier(name: str) -> str:
     return "write" if name in WRITE_TOOLS else "read"
 
 
+def parent_refusal(name: str, token: object) -> str:
+    """ "" for an attested parent in a 1:1 chat, else the sentence Varden relays. Fails closed."""
+    claims, status = verifier.verify(token if isinstance(token, str) else "", "spond." + name)
+    ok = status == "ok" and attest.handle(claims.sender) in parents
+    audit.info("audit tool=%s attest=%s parent=%s dm=%s", name, status, ok, claims.dm)
+    if not ok:
+        return attest.REFUSED
+    return "" if claims.dm else attest.GROUP_REFUSED
+
+
 async def run_tool(name: str, arguments: dict | None) -> CallToolResult:
     """Tool failures are isError with a short Norwegian message; raw exception text stays in the server log."""
     start = time.monotonic()
     error = None
+    arguments = dict(arguments or {})
+    token = arguments.pop(ATTEST_ARG, "")
+    if name in PARENT_TOOLS and (refusal := parent_refusal(name, token)):
+        return CallToolResult(content=[TextContent(type="text", text=refusal)], isError=True)
     try:
         result = await auth.call(name, arguments)
     except ToolError as e:
@@ -265,6 +284,22 @@ def needs_write(body: bytes) -> bool:
 
 
 MAX_BODY = 4 << 20
+ATTEST_ARG = "_varden_attest"
+
+
+def with_attest(body: bytes, token: str) -> bytes:
+    """Put the X-Varden-Attest header into every tools/call's arguments, overwriting what the caller sent.
+    SSE runs tools away from the POST, so the header cannot travel any other way."""
+    try:
+        msgs = json.loads(body)
+    except ValueError:
+        return body
+    for m in msgs if isinstance(msgs, list) else [msgs]:
+        params = m.get("params") if isinstance(m, dict) and m.get("method") == "tools/call" else None
+        if isinstance(params, dict):
+            args = params.get("arguments")
+            params["arguments"] = {**(args if isinstance(args, dict) else {}), ATTEST_ARG: token}
+    return json.dumps(msgs).encode()
 
 
 class WriteGuard:
@@ -289,7 +324,8 @@ class WriteGuard:
                 return await send({"type": "http.response.body", "body": b"request too large"})
             if not msg.get("more_body"):
                 break
-        body = b"".join(chunks)
+        token = next((v.decode("latin-1") for k, v in scope.get("headers", []) if k.lower() == b"x-varden-attest"), "")
+        body = with_attest(b"".join(chunks), token)
         sent = False
 
         async def replay():

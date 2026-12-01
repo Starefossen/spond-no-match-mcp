@@ -20,6 +20,7 @@ An [MCP](https://modelcontextprotocol.io/) server for managing kids' sports acti
 | `get_event_details`   | Full details for a specific event (location, description, RSVP) |
 | `get_attendance`      | Show which events are missing responses for your kids           |
 | `respond_to_event`    | Accept or decline an event for a family member                  |
+| `vote_poll`           | Vote on an open poll for a kid (attested parent, 1:1 chat only) |
 | `search_events`       | Search upcoming events by text in title or description          |
 | `get_updates`         | What's new (the app's notification feed): posts, comments, mentions, event changes; filter by group and `since_hours` |
 | `get_family_digest`   | Everything new for the family since `since_hours` (default 24): first «Svar trengs» (open polls not voted in, unanswered invites, reminders, with deadline), then full post and poll bodies (capped 1500 chars), new comments, new chat messages, event changes, reminders, missing replies; grouped by group, newest first; fetch failures show as «Kunne ikke hente …» |
@@ -29,7 +30,15 @@ An [MCP](https://modelcontextprotocol.io/) server for managing kids' sports acti
 | `get_chat_messages`   | Message history for one chat (newest 10, oldest first)          |
 | `get_attachment`      | Attachment (📎) by id: PDF as text via docling (`DOCLING_URL`), otherwise name and link |
 
-All tools except `respond_to_event` are read-only. Chat history, `get_updates` and post comments use
+`vote_poll` takes `poll_id` (post id from «Svar trengs»), `option` (exact text or 1-based
+number) and `member` (a kid in the poll's `behalfOfIds`). It refuses closed polls and ambiguous or
+unknown options (listing them), and re-voting the same option is a no-op. It needs the `write`
+group and an RFC-028 token (`X-Varden-Attest`, key `ATTEST_KEYS`) from a parent handle in
+`CONTACTS_JSON`, signed in a 1:1 chat; anything else gets the refusal sentence. Group chats are
+refused for now (no check of the parent's own text yet). The Spond vote endpoint is not in the
+spond library (1.2.1) or any public client, so the actual write refuses until it is captured.
+
+All tools except `respond_to_event` and `vote_poll` are read-only. Chat history, `get_updates` and post comments use
 Spond endpoints the `spond` library does not wrap (`GET {chat_url}/chats/{id}/messages`, `GET /core/v1/activities`);
 these are plain GETs and do not mark anything as read.
 

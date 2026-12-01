@@ -49,6 +49,19 @@ spec:
               name: ntfy-token
               key: drift_topic
               optional: true
+        # RFC-028: vote_poll needs an attested parent; no key or no contacts = every vote refused
+        - name: ATTEST_KEYS
+          valueFrom:
+            secretKeyRef:
+              name: spond-attest
+              key: keys
+              optional: true
+        - name: CONTACTS_JSON
+          valueFrom:
+            secretKeyRef:
+              name: fleet-family-contacts
+              key: contacts.json
+              optional: true
         - name: KIDS_CONFIG
           value: '<!-- FAMILY:KIDS_SPOND -->'
         volumeMounts:
