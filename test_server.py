@@ -1,7 +1,7 @@
 """Unit tests for Spond MCP server."""
 
 import time
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
 
 import httpx
@@ -638,7 +638,7 @@ class TestGetPosts:
     async def test_posts_cached(self, service):
         await service.get_posts()
         await service.get_posts()
-        assert service._client.get_posts.await_count == 1
+        assert [c.args[0] for c in service._api_get.await_args_list] == ["posts/", "posts/"]
 
     @pytest.mark.asyncio
     async def test_posts_include_group_name(self, service):
@@ -652,8 +652,7 @@ class TestGetPosts:
     @pytest.mark.asyncio
     async def test_since_days_keeps_recent(self, service):
         fresh = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.000Z")
-        service._client.get_posts.side_effect = None
-        service._client.get_posts.return_value = [{**MOCK_POSTS[0], "timestamp": fresh}, MOCK_POSTS[1]]
+        service.mock_posts = [{**MOCK_POSTS[0], "timestamp": fresh}, MOCK_POSTS[1]]
         result = await handle_tool_call(service, "get_posts", {})
         assert "Innlegg (1 stk)" in result
 
@@ -729,6 +728,156 @@ class TestUpdates:
         assert "Ingen nye hendelser" in result
 
 
+def _ago(hours):
+    return (datetime.now(UTC) - timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+
+POLL = {
+    "id": "POLL_1",
+    "type": "POLL",
+    "groupId": "GROUP_NORDVIK",
+    "ownerId": "PROFILE_COACH",
+    "poll": {
+        "question": "Hvilken dag passer juleavslutning?",
+        "description": "Stem innen fredag.",
+        "options": [{"id": "O1", "text": "Torsdag"}, {"id": "O2", "text": "Fredag"}],
+        "dueBy": "2026-12-04T20:00:00.000Z",
+    },
+}
+
+
+class TestPostsPollsAndGroups:
+    async def test_polls_listed(self, service):
+        service.mock_posts = [*MOCK_POSTS, {**POLL, "timestamp": _ago(1)}]
+        result = await handle_tool_call(service, "get_posts", {})
+        assert "Avstemning: Hvilken dag passer juleavslutning?" in result
+        assert "Alternativer: Torsdag / Fredag" in result
+        assert "Svarfrist: fredag 04.12 kl. 21:00" in result
+
+    async def test_group_filter_is_client_side(self, service):
+        service.mock_posts = [*MOCK_POSTS, {**POLL, "timestamp": _ago(1)}]
+        result = await handle_tool_call(service, "get_posts", {"group_name": "Nordvik", "since_days": 36500})
+        assert "POLL_1" in result and "POST_1" not in result
+        assert all("groupId" not in c.args[1] for c in service._api_get.await_args_list if c.args[0] == "posts/")
+
+    async def test_newest_first_across_types(self, service):
+        service.mock_posts = [{**MOCK_POSTS[0], "timestamp": _ago(5)}, {**POLL, "timestamp": _ago(1)}]
+        result = await handle_tool_call(service, "get_posts", {})
+        assert result.index("POLL_1") < result.index("POST_1")
+
+
+class TestEventDetails:
+    async def test_fetched_by_id_not_from_last_window(self, service):
+        await service.get_events(days=1, group_id="GROUP_SOLVIK")
+        result = await handle_tool_call(service, "get_event_details", {"event_id": "EVT_CANCELLED"})
+        assert "AVLYST" in result
+        service._client.get_event.assert_not_awaited()
+
+
+class TestFamilyDigest:
+    @pytest.fixture
+    def fresh(self, service):
+        long_body = "Juleavslutning 12.12. Ta med pepperkaker. " + "x" * 2000
+        service.mock_posts = [
+            {
+                **MOCK_POSTS[0],
+                "timestamp": _ago(2),
+                "body": long_body,
+                "comments": [{**MOCK_POSTS[0]["comments"][0], "timestamp": _ago(1)}],
+            },
+            {**MOCK_POSTS[2], "comments": [{**MOCK_POSTS[2]["comments"][0], "timestamp": _ago(0.5), "children": []}]},
+            {**POLL, "timestamp": _ago(3)},
+        ]
+        service._client.get_messages.return_value = [
+            {**conftest.MOCK_CHATS[0], "newestTimestamp": _ago(1)},
+            {**conftest.MOCK_CHATS[1], "newestTimestamp": _ago(500)},
+        ]
+        msgs = [{**m, "timestamp": _ago(4 - m["msgNum"])} for m in conftest.MOCK_MESSAGES]
+        acts = [
+            {
+                "type": "update_event",
+                "timestamp": _ago(1),
+                "spond": {"id": "EVT_CANCELLED"},
+                "group": {"id": "GROUP_FJORDVIK"},
+            },
+            {
+                "type": "invite_event",
+                "timestamp": _ago(2),
+                "spond": {"id": "EVENT_GONE"},
+                "group": {"id": "GROUP_SOLVIK"},
+            },
+            {
+                "type": "nag",
+                "timestamp": _ago(3),
+                "post": {"id": "POLL_1"},
+                "group": {"id": "GROUP_NORDVIK"},
+                "user": {"id": "PROFILE_COACH"},
+            },
+            {
+                "type": "post_poll_vote",
+                "timestamp": _ago(3),
+                "post": {"id": "POLL_1"},
+                "group": {"id": "GROUP_NORDVIK"},
+            },
+        ]
+        base = service._api_get.side_effect
+
+        async def api_get(path, params=None, chat=False):
+            if path == "activities":
+                return acts
+            if path == "chats/CHAT_DM/messages":
+                return msgs
+            return await base(path, params, chat)
+
+        service._api_get.side_effect = api_get
+        return service
+
+    async def test_posts_full_body_capped(self, fresh):
+        result = await handle_tool_call(fresh, "get_family_digest", {})
+        assert "Ta med pepperkaker" in result
+        assert "[kuttet: " in result and "get_post_comments(post_id=POST_1)" in result
+        assert "x" * 1400 in result and "x" * 1600 not in result
+
+    async def test_poll_and_group(self, fresh):
+        result = await handle_tool_call(fresh, "get_family_digest", {})
+        assert "Nordvik" in result.split("ny avstemning")[0].rsplit("\n\n", 1)[-1]
+        assert "ny avstemning fra Trener Hansen: Avstemning: Hvilken dag" in result
+        assert "purring på svar i Nordvik skole kull 2014 av Trener Hansen om «Avstemning:" in result
+        assert "poll_vote" not in result
+
+    async def test_new_comments_even_on_old_posts(self, fresh):
+        result = await handle_tool_call(fresh, "get_family_digest", {})
+        assert "kommentar fra Ola Nordmann på «Drikkeflasker»: Notert!" in result
+        assert "kommentar fra Ola Nordmann på «Velkommen til ny sesong" in result
+        assert "Velkommen til ny sesong! Første trening" not in result
+
+    async def test_chat_new_messages_newest_first(self, fresh):
+        result = await handle_tool_call(fresh, "get_family_digest", {})
+        assert result.index("Trener Hansen: Kan du kjøre?") < result.index("Ola Nordmann: Hei!")
+        assert "[chat_id: CHAT_DM]" in result and "CHAT_GROUP" not in result
+
+    async def test_event_changes_and_failure_line(self, fresh):
+        result = await handle_tool_call(fresh, "get_family_digest", {})
+        assert "AVLYST: Trening" in result and "[event_id: EVT_CANCELLED]" in result
+        assert "Kunne ikke hente aktiviteten EVENT_GONE (RuntimeError)." in result
+        assert "Svarfrist" in result or "mangler svar" in result or "besvart" in result
+
+    async def test_grouped_newest_first(self, fresh):
+        result = await handle_tool_call(fresh, "get_family_digest", {})
+        assert result.index("Fjordvik FK G2013:") < result.index("Nordvik")
+
+    async def test_failed_fetch_is_visible(self, fresh):
+        fresh._client.get_messages.side_effect = RuntimeError("boom")
+        result = await handle_tool_call(fresh, "get_family_digest", {})
+        assert "Kunne ikke hente chatter (RuntimeError)." in result
+        assert "Ta med pepperkaker" in result
+
+    async def test_nothing_new(self, service):
+        service._client.get_messages.return_value = []
+        result = await handle_tool_call(service, "get_family_digest", {"since_hours": 1})
+        assert "Ingen nye innlegg" in result
+
+
 # --- Tool definitions ---
 
 
@@ -758,7 +907,7 @@ class TestToolDefinitions:
         assert "accept" in respond["inputSchema"]["required"]
 
     def test_expected_tool_count(self):
-        assert len(TOOLS) == 12
+        assert len(TOOLS) == 13
 
     def test_tool_names(self):
         names = {t["name"] for t in TOOLS}
@@ -774,6 +923,7 @@ class TestToolDefinitions:
             "get_chat_messages",
             "get_post_comments",
             "get_updates",
+            "get_family_digest",
             "get_attachment",
         }
 

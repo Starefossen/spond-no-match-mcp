@@ -148,6 +148,8 @@ _URL_USER = re.compile(r"\b([A-Za-z][A-Za-z0-9+.\-]*://)[^/\s@\"']+@")
 _URL_QUERY = re.compile(r"\b([A-Za-z][A-Za-z0-9+.\-]*://[^\s?#\"']*)[?#][^\s\"']*")
 _BARE_CREDS = re.compile(r"(^|[\s\"'(=,;])([^\s/@:\"'(=,;]+):[^\s/@\"']+@([A-Za-z0-9\-]+\.)?")
 _AUTH_HDR = re.compile(r"(?i)\b(bearer|basic):?\s+([A-Za-z0-9._~+/=\-]+)")
+
+
 def _key(words: str) -> str:
     # Starts only at the start of a key run and is atomic, so a long key cannot backtrack.
     return r"(?<![a-z0-9_\-])(?>[a-z0-9_\-]*?(?:" + words + r")[a-z0-9_\-]*+)"

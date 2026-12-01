@@ -128,7 +128,8 @@ class SpondService:
         return events
 
     async def get_event(self, event_id: str) -> dict:
-        return await self._client.get_event(event_id)
+        # The library's get_event only searches the last get_events window, so invites outside it failed.
+        return await self._api_get(f"sponds/{event_id}")
 
     async def change_response(self, event_id: str, member_id: str, accept: bool, decline_message: str = "") -> dict:
         payload = {"accepted": "true"} if accept else {"accepted": "false"}
@@ -198,8 +199,16 @@ class SpondService:
         cached = self._get_cached(cache_key, self.POSTS_TTL)
         if cached is not None:
             return cached
-        posts = await self._client.get_posts(group_id=group_id, max_posts=max_posts, include_comments=True)
-        result = posts or []
+        # The library asks only for type=PLAIN (no polls), and Spond's groupId filter skips newer posts
+        # in some groups (live 2026-12-01), so fetch both types unfiltered and filter here.
+        posts: list[dict] = []
+        for kind in ("PLAIN", "POLL"):
+            params = {"type": kind, "max": str(max_posts if not group_id else 50), "includeComments": "true"}
+            posts += await self._api_get("posts/", params) or []
+        if group_id:
+            # shortcut: a quiet group may have no post among the newest 50; page if that bites.
+            posts = [p for p in posts if p.get("groupId") == group_id]
+        result = sorted(posts, key=lambda p: p.get("timestamp", ""), reverse=True)[:max_posts]
         self._set_cached(cache_key, result)
         return result
 
@@ -359,8 +368,7 @@ def oneline(text: str | None) -> str:
 CHAT_TYPES = {"DM": "privat", "GROUP": "gruppe", "CLUB_MESSAGE": "klubb"}
 
 
-def format_chat_summary(chat: dict, people: dict[str, str] | None = None) -> str:
-    people = people or {}
+def chat_title(chat: dict, people: dict[str, str]) -> str:
     title = chat.get("name")
     if not title:
         participants = chat.get("participants", [])
@@ -368,6 +376,12 @@ def format_chat_summary(chat: dict, people: dict[str, str] | None = None) -> str
         title = ", ".join(names) or "Privat chat"
         if len(participants) > 3:
             title += f" +{len(participants) - 3}"
+    return title
+
+
+def format_chat_summary(chat: dict, people: dict[str, str] | None = None) -> str:
+    people = people or {}
+    title = chat_title(chat, people)
     kind = CHAT_TYPES.get(chat.get("type", ""), chat.get("type", "").lower())
     line = f"{title} ({kind}"
     msg = chat.get("message") or {}
@@ -441,12 +455,13 @@ def format_post_summary(
         local = ts.astimezone(LOCAL_TZ)
         header += f" — {norwegian_weekday(local.weekday())} {local.strftime('%d.%m kl. %H:%M')}"
     lines = [header]
-    if title := (post.get("title") or "").strip():
+    title, body_text = post_text(post)
+    if title:
         lines.append(title)
     if full:
-        if body := " ".join((post.get("body") or "").split()):
+        if body := oneline(body_text):
             lines.append(body)
-    elif body := truncate(post.get("body"), 200):
+    elif body := truncate(body_text, 200):
         if body.endswith("..."):
             body += " … (avkortet, se get_post_comments)"
         lines.append(body)
@@ -456,6 +471,19 @@ def format_post_summary(
     else:
         lines.append(f"[id: {post['id']}]")
     return "\n".join(lines)
+
+
+def post_text(post: dict) -> tuple[str, str]:
+    """Title and body of a post; a poll's question, description, options and due date."""
+    poll = post.get("poll")
+    if not poll:
+        return (post.get("title") or "").strip(), post.get("body") or ""
+    parts = [poll.get("description") or ""]
+    if options := [o.get("text", "") for o in poll.get("options") or []]:
+        parts.append("Alternativer: " + " / ".join(options))
+    if due := parse_timestamp(poll.get("dueBy", "")):
+        parts.append(f"Svarfrist: {norwegian_weekday(due.weekday())} {due.strftime('%d.%m kl. %H:%M')}")
+    return f"Avstemning: {(poll.get('question') or '').strip()}", " ".join(p for p in parts if p)
 
 
 def format_comment(comment: dict, people: dict[str, str], indent: str = "", post_id: str = "") -> list[str]:
@@ -655,6 +683,25 @@ TOOLS = [
                     "default": 48,
                 },
                 "limit": {"type": "integer", "description": "Maks antall hendelser (standard: 20).", "default": 20},
+            },
+        },
+    },
+    {
+        "name": "get_family_digest",
+        "description": (
+            "Alt nytt i Spond for familien i ett kall: nye innlegg og avstemninger med hele teksten, "
+            "nye kommentarer, nye chatmeldinger, endrede, avlyste og nye aktiviteter, purringer og "
+            "aktiviteter som mangler svar. Gruppert per gruppe, nyeste først, én linje per ting med id. "
+            "Det som ikke kunne hentes, står som «Kunne ikke hente …». Markerer ingenting som lest."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "since_hours": {
+                    "type": "integer",
+                    "description": "Bare det som er nytt de siste N timene (standard: 24, maks 336).",
+                    "default": 24,
+                },
             },
         },
     },
@@ -1078,6 +1125,140 @@ async def handle_get_updates(
     return f"Nytt i Spond siste {since_hours} t ({len(seen)} stk, nyeste først):\n" + "\n".join(lines)
 
 
+DIGEST_BODY_LIMIT = 1500
+DIGEST_TEXT_LIMIT = 500
+DIGEST_CHAT_MESSAGES = 5
+DIGEST_EVENT_KINDS = ("schedule_event", "update_event", "cancel_event", "invite_event", "update_spond_comment")
+
+
+def event_line(event: dict, family: dict[str, str]) -> str:
+    return " · ".join(format_event_summary({**event, "description": ""}, family).splitlines())
+
+
+async def handle_get_family_digest(service: SpondService, since_hours: int = 24) -> str:
+    since_hours = max(1, min(int(since_hours), 336))
+    cutoff = datetime.now(UTC) - timedelta(hours=since_hours)
+    groups: dict[str, list[tuple[datetime, str]]] = {}
+    failures: list[str] = []
+
+    def when(ts: str | None) -> datetime | None:
+        dt = parse_timestamp(ts or "")
+        return dt if dt and dt >= cutoff else None
+
+    def add(group: str, dt: datetime, line: str) -> None:
+        groups.setdefault(group or "Uten gruppe", []).append((dt, f"[{dt.strftime('%d.%m %H:%M')}] {line}"))
+
+    async def attempt(what: str, call):
+        try:
+            return await call
+        except Exception as e:
+            logger.warning("get_family_digest: %s failed: %s", what.split(" ")[0], type(e).__name__)
+            failures.append(f"Kunne ikke hente {what} ({type(e).__name__}).")
+            return None
+
+    group_map = await attempt("gruppene", service.get_group_map()) or {}
+    people = await attempt("navn", service.get_people_map()) or {}
+    family = await attempt("familiemedlemmer", service.resolve_family_members()) or {}
+
+    posts = await attempt("innlegg", service.get_posts(max_posts=50))
+    post_titles = {p.get("id"): truncate(" ".join(filter(None, post_text(p))), 40) for p in posts or []}
+    post_ids = set(post_titles)
+    for post in posts or []:
+        pid, group = post.get("id", ""), group_map.get(post.get("groupId", ""), "")
+        title, body = post_text(post)
+        if dt := when(post.get("timestamp")):
+            text = cut(
+                oneline(f"{title}: {body}" if title and body else title or body),
+                DIGEST_BODY_LIMIT,
+                f"get_post_comments(post_id={pid})",
+            )
+            files = "".join(
+                f" 📎 {a['name']} [vedlegg: post:{pid}:{i}]" for i, a in enumerate(extract_attachments(post))
+            )
+            kind = "ny avstemning" if post.get("poll") else "nytt innlegg"
+            add(
+                group, dt, f"{kind} fra {people.get(post.get('ownerId', ''), 'Ukjent')}: {text}{files} [post_id: {pid}]"
+            )
+        about = truncate(title or body, 40)
+        for comment in post.get("comments") or []:
+            for c in (comment, *comment.get("children", [])):
+                if dt := when(c.get("timestamp")):
+                    text = cut(oneline(c.get("text")), DIGEST_TEXT_LIMIT, f"get_post_comments(post_id={pid})")
+                    who = people.get(c.get("fromProfileId", ""), "Ukjent")
+                    add(group, dt, f"kommentar fra {who} på «{about}»: {text} [post_id: {pid}]")
+    if posts and len(posts) >= 50 and when(posts[-1].get("timestamp")):
+        failures.append("Kunne ikke hente alle innlegg i tidsvinduet (Spond gir de 50 nyeste); bruk get_posts.")
+
+    for chat in await attempt("chatter", service.get_chats(max_chats=20)) or []:
+        cid = chat.get("id", "")
+        if not when(chat.get("newestTimestamp") or (chat.get("message") or {}).get("timestamp")):
+            continue
+        title = chat_title(chat, people)
+        messages = await attempt(f"chatten «{title}»", service.get_chat_messages(cid, limit=10))
+        if messages is None:
+            continue
+        new = sorted((m for m in messages if when(m.get("timestamp"))), key=lambda m: m.get("msgNum", 0), reverse=True)
+        group = group_map.get(chat.get("groupId", ""), "") or "Chatter"
+        for m in new[:DIGEST_CHAT_MESSAGES]:
+            sender = people.get(m.get("user", ""), "Ukjent")
+            text = cut(
+                oneline(m.get("text")) or f"({m.get('type', 'melding').lower()})",
+                DIGEST_TEXT_LIMIT,
+                f"get_chat_messages(chat_id={cid})",
+            )
+            add(group, when(m.get("timestamp")), f"chat «{title}»: {sender}: {text} [chat_id: {cid}]")
+        hidden = len(new) - DIGEST_CHAT_MESSAGES
+        if hidden > 0 or len(new) >= 10:
+            more = f"{hidden} eldre nye meldinger" if len(new) < 10 else "flere nye meldinger kan finnes"
+            add(
+                group,
+                when(new[-1].get("timestamp")),
+                f"chat «{title}»: {more}; bruk get_chat_messages [chat_id: {cid}]",
+            )
+
+    activities = await attempt("varsler (aktiviteter og purringer)", service.get_activities(100))
+    seen_events: set[str] = set()
+    reached_cutoff = False
+    for act in activities or []:
+        dt = when(act.get("timestamp"))
+        if not dt:
+            reached_cutoff = True
+            break
+        kind = act.get("type", "")
+        group = (act.get("group") or {}).get("name") or group_map.get((act.get("group") or {}).get("id", ""), "")
+        event_id = (act.get("spond") or {}).get("id", "")
+        if kind in DIGEST_EVENT_KINDS and event_id:
+            if event_id in seen_events:
+                continue
+            seen_events.add(event_id)
+            event = await attempt(f"aktiviteten {event_id}", service.get_event(event_id))
+            if event:
+                label = "AVLYST" if event.get("cancelled") else ACTIVITY_LABELS.get(kind, kind)
+                add(group, dt, f"{label}: {event_line(event, family)} [event_id: {event_id}]")
+        elif kind == "nag" or (
+            kind in ("comment", "post_comment") and (act.get("post") or {}).get("id") not in post_ids
+        ):
+            line = format_activity(act, group_map, people).split("] ", 1)[1]
+            if about := post_titles.get((act.get("post") or {}).get("id")):
+                line = line.replace(" [post_id:", f" om «{about}» [post_id:", 1)
+            add(group, dt, line)
+    if activities and not reached_cutoff and len(activities) >= 100:
+        failures.append("Kunne ikke hente eldre varsler i tidsvinduet (Spond gir de 100 nyeste).")
+
+    unanswered = await attempt("svarstatus", handle_get_attendance(service, days=14))
+
+    lines = [f"Nytt i Spond siste {since_hours} t (gruppert per gruppe, nyeste først):", *failures]
+    order = sorted(groups.items(), key=lambda kv: max(dt for dt, _ in kv[1]), reverse=True)
+    for group, items in order:
+        lines.append(f"\n{group}:")
+        lines.extend(f"- {line}" for _, line in sorted(items, key=lambda i: i[0], reverse=True))
+    if not groups:
+        lines.append("Ingen nye innlegg, kommentarer, chatmeldinger eller aktivitetsendringer.")
+    if unanswered:
+        lines.append(f"\n{unanswered}")
+    return "\n".join(lines)
+
+
 ATTACHMENT_TEXT_LIMIT = 15000
 ATTACHMENT_MAX_BYTES = 20 * 1024 * 1024
 
@@ -1257,6 +1438,8 @@ async def handle_tool_call(service: SpondService, name: str, arguments: dict | N
             since_hours=args.get("since_hours", 48),
             limit=args.get("limit", 20),
         )
+    elif name == "get_family_digest":
+        return await handle_get_family_digest(service, since_hours=args.get("since_hours", 24))
     elif name == "get_chats":
         return await handle_get_chats(
             service,

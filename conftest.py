@@ -363,7 +363,17 @@ def service(mock_spond_client):
     """SpondService with mock client and kids config."""
     svc = SpondService(client=mock_spond_client, kids_config=KIDS_CONFIG)
 
+    svc.mock_posts = list(MOCK_POSTS)
+
     async def api_get(path, params=None, chat=False):
+        if path == "posts/":
+            kind = params["type"]
+            return [p for p in svc.mock_posts if p.get("type", "PLAIN") == kind][: int(params["max"])]
+        if path.startswith("sponds/"):
+            event_id = path.removeprefix("sponds/")
+            found = [e for e in (MOCK_EVENT_DETAIL, MOCK_EVENT_CANCELLED, *MOCK_ALL_EVENTS) if e["id"] == event_id]
+            if found:
+                return found[0]
         if path == "activities":
             return mock_activities()
         if path == "chats/CHAT_DM/messages":
