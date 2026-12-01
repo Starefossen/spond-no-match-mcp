@@ -310,10 +310,6 @@ class WriteGuard:
         return await self.write(scope, replay, audit_denied)
 
 
-def write_required() -> bool:
-    return os.environ.get("WRITE_REQUIRES_WRITE_GROUP", "").strip().lower() in ("1", "t", "true", "yes")
-
-
 # HTTP handlers
 async def handle_sse(request: Request):
     async with sse.connect_sse(request.scope, request.receive, request._send) as (
@@ -386,7 +382,8 @@ def build_app(callers: mcpauth.Auth) -> Starlette:
             Mount("/api/exercise", app=callers.require("exercise", Starlette(routes=[Route("/days", exercise_days)]))),
             Mount(
                 "/",
-                app=(WriteGuard if write_required() else lambda c, a: c.require("read", a))(
+                # Fail closed: respond_to_event always needs the write group, whatever the env says.
+                app=WriteGuard(
                     callers,
                     Starlette(
                         routes=[
@@ -413,8 +410,8 @@ if __name__ == "__main__":
         raise SystemExit(f"{e}; refusing to start without auth") from None
     if not callers.has("read"):
         raise SystemExit("mcpauth: no read group; refusing to start")
-    if write_required() and not callers.has("write"):
-        raise SystemExit("mcpauth: WRITE_REQUIRES_WRITE_GROUP set but no write group; refusing to start")
+    if not callers.has("write"):
+        raise SystemExit("mcpauth: no write group; refusing to start")
     require_credentials()
     port = int(os.environ.get("PORT", "8080"))
     logger.info("spond MCP server starting on :%d (auth enabled)", port)

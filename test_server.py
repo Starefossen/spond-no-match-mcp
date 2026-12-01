@@ -1046,6 +1046,12 @@ class TestFamilyDigest:
         assert "ingenting" not in head
         assert "Kunne ikke hente kommende aktiviteter – listen kan være ufullstendig" in head
 
+    async def test_open_poll_behind_many_plain_posts(self, fresh):
+        self._svar(fresh)
+        poll = fresh.mock_posts[0]
+        fresh.mock_posts = [{**MOCK_POSTS[1], "id": f"P{i}", "timestamp": _ago(1)} for i in range(50)] + [poll]
+        assert "avstemning «Hvilken dag" in self._head(await handle_tool_call(fresh, "get_family_digest", {}))
+
     async def test_soonest_deadline_first(self, fresh):
         self._svar(fresh)
         late = {

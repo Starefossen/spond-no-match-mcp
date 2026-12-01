@@ -233,3 +233,16 @@ async def test_tool_error_keeps_trusted_link(monkeypatch):
 @pytest.mark.parametrize("tok", ["dXNlcjpwYXNz", "ABCDEFGHsecretval"])
 def test_redact_whole_auth_token(tok):
     assert tok not in main.redact(f"Basic {tok}") and tok not in main.redact(f"Bearer {tok}")
+
+
+def test_write_tier_enforced_without_env(tmp_path, monkeypatch):
+    monkeypatch.delenv("WRITE_REQUIRES_WRITE_GROUP", raising=False)
+    for g, n, t in (("read", "varden", "read-secret-token-xyz"), ("write", "varden", "write-secret-token-xyz")):
+        (tmp_path / g).mkdir(exist_ok=True)
+        (tmp_path / g / n).write_text(t)
+    client = TestClient(main.build_app(mcpauth.load(str(tmp_path))), raise_server_exceptions=False)
+    body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "respond_to_event"}}
+    assert (
+        client.post("/messages/", json=body, headers={"Authorization": "Bearer read-secret-token-xyz"}).status_code
+        == 401
+    )

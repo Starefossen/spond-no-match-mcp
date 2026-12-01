@@ -40,6 +40,9 @@ spec:
           value: "https://docling.docling.fn.flaatten.org"
         - name: MCP_CALLERS_DIR
           value: /var/run/mcp-callers
+        # RFC-023: respond_to_event needs group write; main.py enforces it even without this.
+        - name: WRITE_REQUIRES_WRITE_GROUP
+          value: "true"
         - name: NTFY_TOPIC
           valueFrom:
             secretKeyRef:
@@ -114,5 +117,7 @@ spec:
               items:
               - key: read.json
                 path: read/jwks.json
+              - key: write.json
+                path: write/jwks.json
       serviceAccountName: default
       automountServiceAccountToken: false

@@ -1195,10 +1195,19 @@ async def handle_get_family_digest(service: SpondService, since_hours: int = 24)
             if deadline
             else ""
         )
-        needs[target] = (deadline, f"{what}{f' i {group}' if group else ''}{due} [{ref}: {target}]")
+        needs[target] = (
+            deadline,
+            f"{what}{f' i {group}' if group else ''}{due}" + (f" [{ref}: {target}]" if ref else ""),
+        )
 
     closed_polls = set()
-    for post in posts or []:
+    # Polls come separately: in the merged newest-50, older open polls fall off behind plain posts.
+    polls = await attempt("avstemninger", service._api_get("posts/", {"type": "POLL", "max": "50"})) or []
+    if len(polls) >= 50 and not (polls[-1].get("poll") or {}).get("expired"):
+        need(
+            "_poll_cap", None, "Kunne ikke hente alle avstemninger (Spond gir de 50 nyeste); se Spond-appen", "", "cap"
+        )
+    for post in polls:
         poll = post.get("poll")
         if not poll:
             continue
@@ -1350,7 +1359,8 @@ async def handle_get_family_digest(service: SpondService, since_hours: int = 24)
     lines += [
         f"- Kunne ikke hente {what} – listen kan være ufullstendig"
         for what in failed
-        if what in ("innlegg", "kommende aktiviteter", "familiemedlemmer", "varsler (aktiviteter og purringer)")
+        if what
+        in ("innlegg", "avstemninger", "kommende aktiviteter", "familiemedlemmer", "varsler (aktiviteter og purringer)")
     ]
     if len(lines) == 1:
         lines.append("- ingenting")
