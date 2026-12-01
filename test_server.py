@@ -854,7 +854,7 @@ class TestFamilyDigest:
         result = await handle_tool_call(fresh, "get_family_digest", {})
         assert "Nordvik" in result.split("ny avstemning")[0].rsplit("\n\n", 1)[-1]
         assert "ny avstemning fra Trener Hansen: Avstemning: Hvilken dag" in result
-        assert "purring om «Avstemning: Hvilken dag" in result and "i Nordvik skole kull 2014" in result
+        assert "(kunne ikke sjekke stemme) i Nordvik skole kull 2014" in result
         assert "poll_vote" not in result
 
     async def test_new_comments_even_on_old_posts(self, fresh):
@@ -1017,6 +1017,63 @@ class TestFamilyDigest:
         assert head.count("[post_id: POLL_1]") == 1
         assert "mangler svar fra" in head and "[event_id:" in head
         assert "svarfrist" in head
+
+    def _head(self, result):
+        return result.split("Svar trengs:", 1)[1].split("\n\n", 1)[0]
+
+    async def test_poll_without_behalf_shown_unchecked(self, fresh):
+        fresh.mock_posts = [{**POLL, "timestamp": _ago(300), "poll": {**POLL["poll"], "expired": False}}]
+        head = self._head(await handle_tool_call(fresh, "get_family_digest", {}))
+        assert "Hvilken dag passer juleavslutning?» (kunne ikke sjekke stemme)" in head
+
+    @pytest.mark.parametrize(
+        "vote", [{"id": "MEMBER_OLIVER"}, {"memberId": "MEMBER_OLIVER"}, {"profileId": "MEMBER_OLIVER"}]
+    )
+    async def test_vote_objects_count(self, fresh, vote):
+        self._svar(fresh)
+        fresh.mock_posts[0]["poll"]["options"][0]["votes"] = [vote]
+        assert "POLL_1" not in self._head(await handle_tool_call(fresh, "get_family_digest", {}))
+
+    async def test_unknown_vote_shape_unchecked(self, fresh):
+        self._svar(fresh)
+        fresh.mock_posts[0]["poll"]["options"][0]["votes"] = [42]
+        assert "(kunne ikke sjekke stemme)" in self._head(await handle_tool_call(fresh, "get_family_digest", {}))
+
+    async def test_failed_lookup_not_ingenting(self, fresh):
+        fresh._client.get_events.side_effect = RuntimeError("boom")
+        fresh.mock_posts = []
+        head = self._head(await handle_tool_call(fresh, "get_family_digest", {}))
+        assert "ingenting" not in head
+        assert "Kunne ikke hente kommende aktiviteter – listen kan være ufullstendig" in head
+
+    async def test_soonest_deadline_first(self, fresh):
+        self._svar(fresh)
+        late = {
+            **fresh.mock_posts[0],
+            "id": "POLL_LATE",
+            "poll": {**fresh.mock_posts[0]["poll"], "question": "Sen", "dueBy": "2026-12-20T20:00:00.000Z"},
+        }
+        fresh.mock_posts = [late, fresh.mock_posts[0]]
+        head = self._head(await handle_tool_call(fresh, "get_family_digest", {}))
+        assert head.index("POLL_1") < head.index("POLL_LATE")
+
+    async def test_cancelled_invite_skipped(self, fresh):
+        fresh.mock_posts = []
+        fresh._client.get_events.side_effect = None
+        fresh._client.get_events.return_value = [
+            {**conftest.MOCK_EVENT_CANCELLED, "responses": {"unansweredIds": ["MEMBER_OLIVER"]}}
+        ]
+        assert "EVT_CANCELLED" not in self._head(await handle_tool_call(fresh, "get_family_digest", {}))
+
+    async def test_no_reminder_for_voted_poll(self, fresh):
+        self._svar(fresh)
+        fresh.mock_posts[0]["poll"]["options"][0]["votes"] = ["MEMBER_OLIVER"]
+        assert "POLL_1" not in self._head(await handle_tool_call(fresh, "get_family_digest", {}))
+
+    async def test_no_reminder_for_expired_poll(self, fresh):
+        self._svar(fresh)
+        fresh.mock_posts[0]["poll"]["expired"] = True
+        assert "POLL_1" not in self._head(await handle_tool_call(fresh, "get_family_digest", {}))
 
     async def test_svar_trengs_reminder(self, fresh):
         fresh.mock_posts = []

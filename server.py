@@ -1136,6 +1136,15 @@ DIGEST_CHAT_MESSAGES = 5
 DIGEST_EVENT_KINDS = ("schedule_event", "update_event", "cancel_event", "invite_event", "update_spond_comment")
 
 
+def voter_id(vote: Any) -> str | None:
+    """A vote is a member id (live 2026-12-01); object shapes are accepted, anything else is None (unknown)."""
+    if isinstance(vote, str):
+        return vote
+    if isinstance(vote, dict):
+        return next((vote[k] for k in ("id", "memberId", "profileId") if isinstance(vote.get(k), str)), None)
+    return None
+
+
 def event_line(event: dict, family: dict[str, str]) -> str:
     line = " · ".join(format_event_summary({**event, "description": ""}, family).splitlines())
     if desc := oneline(event.get("description")):
@@ -1148,6 +1157,7 @@ async def handle_get_family_digest(service: SpondService, since_hours: int = 24)
     cutoff = datetime.now(UTC) - timedelta(hours=since_hours)
     groups: dict[str, list[tuple[datetime, str]]] = {}
     failures: list[str] = []
+    failed: list[str] = []
 
     def when(ts: str | None) -> datetime | None:
         dt = parse_timestamp(ts or "")
@@ -1164,6 +1174,7 @@ async def handle_get_family_digest(service: SpondService, since_hours: int = 24)
         except Exception as e:
             logger.warning("get_family_digest: %s failed: %s", what.split(" ")[0], type(e).__name__)
             failures.append(f"Kunne ikke hente {what} ({type(e).__name__}).")
+            failed.append(what)
             return None
 
     group_map = await attempt("gruppene", service.get_group_map()) or {}
@@ -1191,20 +1202,25 @@ async def handle_get_family_digest(service: SpondService, since_hours: int = 24)
         poll = post.get("poll")
         if not poll:
             continue
-        voters = {v for o in poll.get("options") or [] for v in o.get("votes") or []} | set(
-            poll.get("blankVotes") or []
-        )
-        mine = set(poll.get("behalfOfIds") or [])
-        if poll.get("expired") or (mine and mine <= voters):
+        if poll.get("expired"):
             closed_polls.add(post.get("id"))
             continue
-        if not mine:
+        votes = [v for o in poll.get("options") or [] for v in o.get("votes") or []] + list(
+            poll.get("blankVotes") or []
+        )
+        voters = {voter_id(v) for v in votes}
+        mine = set(poll.get("behalfOfIds") or [])
+        if mine and None not in voters and mine <= voters:
+            closed_polls.add(post.get("id"))
             continue
-        who = ", ".join(sorted(people.get(m, family.get(m, "?")) for m in mine - voters))
+        if not mine or None in voters:
+            status = "kunne ikke sjekke stemme"
+        else:
+            status = "mangler stemme fra " + ", ".join(sorted(people.get(m, family.get(m, "?")) for m in mine - voters))
         need(
             post.get("id", ""),
             parse_timestamp(poll.get("dueBy", "")),
-            f"avstemning «{oneline(poll.get('question'))}» (mangler stemme fra {who})",
+            f"avstemning «{oneline(poll.get('question'))}» ({status})",
             group_map.get(post.get("groupId", ""), ""),
             "post_id",
         )
@@ -1330,7 +1346,14 @@ async def handle_get_family_digest(service: SpondService, since_hours: int = 24)
 
     far = datetime.max.replace(tzinfo=UTC)
     lines = ["Svar trengs:"]
-    lines += [f"- {line}" for _, line in sorted(needs.values(), key=lambda n: n[0] or far)] or ["- ingenting"]
+    lines += [f"- {line}" for _, line in sorted(needs.values(), key=lambda n: n[0] or far)]
+    lines += [
+        f"- Kunne ikke hente {what} – listen kan være ufullstendig"
+        for what in failed
+        if what in ("innlegg", "kommende aktiviteter", "familiemedlemmer", "varsler (aktiviteter og purringer)")
+    ]
+    if len(lines) == 1:
+        lines.append("- ingenting")
     lines += ["", f"Nytt i Spond siste {since_hours} t (gruppert per gruppe, nyeste først):", *failures]
     order = sorted(groups.items(), key=lambda kv: max(dt for dt, _ in kv[1]), reverse=True)
     for group, items in order:
