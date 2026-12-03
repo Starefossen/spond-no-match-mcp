@@ -225,6 +225,8 @@ def parent_refusal(name: str, token: object) -> str:
     claims, status = verifier.verify(token if isinstance(token, str) else "", "spond." + name)
     ok = status == "ok" and attest.handle(claims.sender) in parents
     audit.info("audit tool=%s attest=%s parent=%s dm=%s", name, status, ok, claims.dm)
+    if status == "ok" and claims.sender == attest.MIXED_SENDER:
+        return attest.MIXED_REFUSED
     if not ok:
         return attest.REFUSED
     return "" if claims.dm else attest.GROUP_REFUSED

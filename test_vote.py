@@ -115,12 +115,14 @@ def b64(s):
     return base64.urlsafe_b64encode(s.encode()).decode().rstrip("=")
 
 
-def mint(sender=PARENT, tool="spond.vote_poll", exp=None, nonce=None, chat="dm", v4=False, key=KEY):
+def mint(sender=PARENT, tool="spond.vote_poll", exp=None, nonce=None, chat="dm", v4=False, key=KEY, run=None):
     exp = int(time.time()) + 60 if exp is None else exp
     nonce = nonce or b64(str(time.monotonic_ns()))
     signed = f"v3.{b64(sender)}.{b64(tool)}.{exp}.{nonce}.{chat}"
     if v4:
         signed = "v4" + signed[2:] + f".{b64('imessage:x')}.{b64('stem ja')}.{b64('m1')}"
+    if run:
+        signed = "v5" + signed[2:] + f".{b64('imessage:x')}.{b64('stem ja')}.{b64('m1')}.{run}"
     sig = base64.urlsafe_b64encode(hmac.new(key.encode(), signed.encode(), hashlib.sha256).digest()).decode()
     return signed + "." + sig.rstrip("=")
 
@@ -131,6 +133,17 @@ def test_go_vector():
     tok = "v3.KzQ3OTAwMDAwMDE.c3BvbmQudm90ZV9wb2xs.1700000060.n1.dm.jxhf0PPwRN6ibxQC_qowH_bRW8ihGozLm_umASQU6N0"
     assert mint(exp=1700000060, nonce="n1") == tok
     assert v.verify(tok, "spond.vote_poll", 1700000000) == (attest.Claims(sender=PARENT, dm=True), "ok")
+
+
+def test_go_v5_vector():
+    # Same token as libs/attest TestRunClaim (minted by the Varden plugin).
+    v = attest.Verifier("new-key-0123456789abcdef0123456789")
+    tok = (
+        "v5.KzQ3OTAwMDAwMDI.ZmxlZXQuc2NyZWVuX2NvcnJlY3Q.1000060.bm9uY2U.group.Y2hhdF9pZDoy"
+        ".Z2kgS3Jpc3RpYW4gNSBtaW4.bXNnLTE.solo.XhRgnNwuy0aYvq8ycYzsdAlhMzGqcckkE0NQzarJR80"
+    )
+    c, s = v.verify(tok, "fleet.screen_correct", 1_000_000)
+    assert s == "ok" and c == attest.Claims(sender="+4790000002", text="gi Kristian 5 min", message_id="msg-1")
 
 
 def test_verifier_statuses():
@@ -146,7 +159,18 @@ def test_verifier_statuses():
     assert v.verify(tok, "spond.vote_poll")[1] == "ok"
     assert v.verify(tok, "spond.vote_poll")[1] == "replay"
     c, s = v.verify(mint(v4=True, chat="group"), "spond.vote_poll")
-    assert s == "ok" and not c.dm and c.text == "stem ja"
+    assert s == "ok" and not c.dm and c == attest.Claims(sender=attest.MIXED_SENDER)
+    c, s = v.verify(mint(run="solo", chat="group"), "spond.vote_poll")
+    assert s == "ok" and c == attest.Claims(sender=PARENT, text="stem ja", message_id="m1")
+    for chat in ("group", "dm"):
+        c, s = v.verify(mint(run="mixed", chat=chat), "spond.vote_poll")
+        assert s == "ok" and c.sender == attest.MIXED_SENDER and c.text == ""
+    c, s = v.verify(mint(run="solo"), "spond.vote_poll")
+    assert s == "ok" and c.dm and c.sender == PARENT
+    assert v.verify(mint(run="x"), "spond.vote_poll")[1] == "malformed"
+    p = mint(run="mixed").split(".")
+    p[9] = "solo"
+    assert v.verify(".".join(p), "spond.vote_poll")[1] == "bad_signature"
     assert attest.Verifier("short").verify(mint(), "spond.vote_poll")[1] == "bad_signature"
 
 
@@ -180,8 +204,11 @@ ARGS = {"poll_id": "POLL_V", "option": "Ja", "member": "Oliver"}
         ("", attest.REFUSED),
         ("forged", attest.REFUSED),
         (lambda: mint(sender="+4711111111"), attest.REFUSED),
-        (lambda: mint(chat="group"), attest.GROUP_REFUSED),
-        (lambda: mint(v4=True, chat="group"), attest.GROUP_REFUSED),
+        (lambda: mint(chat="group"), attest.MIXED_REFUSED),
+        (lambda: mint(v4=True, chat="group"), attest.MIXED_REFUSED),
+        (lambda: mint(run="mixed", chat="group"), attest.MIXED_REFUSED),
+        (lambda: mint(run="mixed"), attest.MIXED_REFUSED),
+        (lambda: mint(run="solo", chat="group"), attest.GROUP_REFUSED),
     ],
 )
 async def test_gate_refuses(gate, token, refusal):
@@ -191,8 +218,9 @@ async def test_gate_refuses(gate, token, refusal):
     gate.vote_poll.assert_not_awaited()
 
 
-async def test_gate_allows_dm_parent(gate):
-    r = await main.run_tool("vote_poll", {**ARGS, main.ATTEST_ARG: mint(v4=True)})
+@pytest.mark.parametrize("kw", [{"v4": True}, {"run": "solo"}])
+async def test_gate_allows_dm_parent(gate, kw):
+    r = await main.run_tool("vote_poll", {**ARGS, main.ATTEST_ARG: mint(**kw)})
     assert not r.isError and r.content[0].text.startswith("Stemte «Ja» for Oliver")
 
 

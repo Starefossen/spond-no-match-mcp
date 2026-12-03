@@ -1,7 +1,8 @@
-"""RFC-028 sender tokens: a port of libs/attest VerifyClaims (v3 and v4) for spond.
+"""RFC-028 sender tokens: a port of libs/attest VerifyClaims (v3, v4 and v5) for spond.
 
 Token: v3.<b64 sender>.<b64 server.tool>.<exp>.<nonce>.<dm|group>.<hmac> or v4 with
-<b64 origin>.<b64 text>.<b64 msgid> before the hmac. v2 is not accepted here: spond
+<b64 origin>.<b64 text>.<b64 msgid> before the hmac; v5 adds <solo|mixed> after that.
+Only a v5 solo or a 1:1 token names its sender; any other group run is MIXED_SENDER. v2 is not accepted here: spond
 only needs the chat claim. Keys come from ATTEST_KEYS (comma-separated, >= 32 chars).
 """
 
@@ -27,6 +28,8 @@ MAX_LEN = 2048
 REFUSED = "Jeg fikk ikke bekreftet hvem som spør, så jeg kan ikke gjøre det nå."
 DM_ONLY = "i en egen melding til meg"
 GROUP_REFUSED = "Dette kan bare mamma eller pappa gjøre, " + DM_ONLY + "."
+MIXED_REFUSED = "Flere skrev samtidig i gruppa. Prøv igjen om litt, eller skriv til meg direkte."
+MIXED_SENDER = "mixed-run"
 
 
 @dataclass
@@ -66,7 +69,12 @@ class Verifier:
             return Claims(), "malformed"
         parts = token.split(".")
         chat_ok = len(parts) > 5 and parts[5] in ("dm", "group")
-        if not chat_ok or not ((parts[0] == "v3" and len(parts) == 7) or (parts[0] == "v4" and len(parts) == 10)):
+        run_ok = len(parts) == 11 and parts[9] in ("solo", "mixed")
+        if not chat_ok or not (
+            (parts[0] == "v3" and len(parts) == 7)
+            or (parts[0] == "v4" and len(parts) == 10)
+            or (parts[0] == "v5" and run_ok)
+        ):
             return Claims(), "malformed"
         try:
             sig = _b64(parts[-1])
@@ -79,8 +87,8 @@ class Verifier:
             sender = _b64(parts[1]).decode()
             bound = _b64(parts[2]).decode()
             exp = int(parts[3])
-            text = _b64(parts[7]).decode() if parts[0] == "v4" else ""
-            msg_id = _b64(parts[8]).decode() if parts[0] == "v4" else ""
+            text = _b64(parts[7]).decode() if parts[0] in ("v4", "v5") else ""
+            msg_id = _b64(parts[8]).decode() if parts[0] in ("v4", "v5") else ""
         except (ValueError, binascii.Error, UnicodeDecodeError):
             return Claims(), "malformed"
         if not sender or not parts[4]:
@@ -96,7 +104,10 @@ class Verifier:
             if parts[4] in self._seen:
                 return Claims(), "replay"
             self._seen[parts[4]] = exp
-        return Claims(sender=sender, dm=parts[5] == "dm", text=text, message_id=msg_id), "ok"
+        c = Claims(sender=sender, dm=parts[5] == "dm", text=text, message_id=msg_id)
+        if (parts[0] == "v5" and parts[9] != "solo") or (parts[0] != "v5" and not c.dm):
+            c.sender, c.text, c.message_id = MIXED_SENDER, "", ""
+        return c, "ok"
 
 
 def handle(s: str) -> str:
