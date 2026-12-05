@@ -37,10 +37,11 @@ def poll(**kw):
 def svc(service):
     service.mock_posts = [poll()]
 
-    async def vote(post_id, option_id, member_id):
+    async def vote(post_id, option_id, member_id, value=True):
         for o in service.mock_posts[0]["poll"]["options"]:
             if o["id"] == option_id:
-                o["votes"].append(member_id)
+                o["votes"] = [v for v in o["votes"] if v != member_id] + ([member_id] if value else [])
+        return json.loads(json.dumps(service.mock_posts[0]))
 
     service.vote_poll = AsyncMock(side_effect=vote)
     return service
@@ -53,7 +54,7 @@ def call(svc, option, member="Oliver", poll_id="POLL_V"):
 @pytest.mark.parametrize("option", ["Ja", " ja ", "1"])
 async def test_votes_by_text_or_index(svc, option):
     assert await call(svc, option) == "Stemte «Ja» for Oliver i «Øystese Cup 2027»."
-    svc.vote_poll.assert_awaited_once_with("POLL_V", "O1", "MEMBER_OLIVER")
+    svc.vote_poll.assert_awaited_once_with("POLL_V", "O1", "MEMBER_OLIVER", True)
 
 
 async def test_revote_same_option_is_ok(svc):
@@ -102,10 +103,87 @@ async def test_digest_drops_poll_after_vote(svc):
     assert "POLL_V" not in after.split("Svar trengs:", 1)[1].split("\n\n", 1)[0]
 
 
-async def test_real_service_refuses_until_endpoint_known(service):
-    service.mock_posts = [poll()]
-    with pytest.raises(ToolError, match="ikke stemme i Spond ennå"):
-        await call(service, "Ja")
+async def test_single_choice_votes_first_then_removes_old_if_still_there(svc):
+    svc.mock_posts = [
+        poll(options=[{"id": "O1", "text": "Ja", "votes": ["MEMBER_OLIVER"]}, {"id": "O2", "text": "Nei", "votes": []}])
+    ]
+    await call(svc, "Nei")
+    assert [c.args for c in svc.vote_poll.await_args_list] == [
+        ("POLL_V", "O2", "MEMBER_OLIVER", True),
+        ("POLL_V", "O1", "MEMBER_OLIVER", False),
+    ]
+
+
+async def test_single_choice_replaced_by_spond_needs_no_unvote(svc):
+    svc.mock_posts = [
+        poll(options=[{"id": "O1", "text": "Ja", "votes": ["MEMBER_OLIVER"]}, {"id": "O2", "text": "Nei", "votes": []}])
+    ]
+    replaced = poll(
+        options=[{"id": "O1", "text": "Ja", "votes": []}, {"id": "O2", "text": "Nei", "votes": ["MEMBER_OLIVER"]}]
+    )
+    svc.vote_poll = AsyncMock(return_value=replaced)
+    await call(svc, "Nei")
+    svc.vote_poll.assert_awaited_once_with("POLL_V", "O2", "MEMBER_OLIVER", True)
+
+
+async def test_partial_failure_says_what_state_it_is_in(svc):
+    svc.mock_posts = [
+        poll(options=[{"id": "O1", "text": "Ja", "votes": ["MEMBER_OLIVER"]}, {"id": "O2", "text": "Nei", "votes": []}])
+    ]
+    both = poll(
+        options=[
+            {"id": "O1", "text": "Ja", "votes": ["MEMBER_OLIVER"]},
+            {"id": "O2", "text": "Nei", "votes": ["MEMBER_OLIVER"]},
+        ]
+    )
+    svc.vote_poll = AsyncMock(side_effect=[both, RuntimeError("500")])
+    with pytest.raises(ToolError, match="Stemte «Nei» for Oliver, men den gamle stemmen «Ja» står fortsatt"):
+        await call(svc, "Nei")
+
+
+async def test_unparseable_due_by_refuses(svc):
+    svc.mock_posts = [poll(dueBy="snart")]
+    with pytest.raises(ToolError, match="stengt"):
+        await call(svc, "Ja")
+    svc.vote_poll.assert_not_awaited()
+
+
+async def test_multiple_choice_keeps_other_votes(svc):
+    svc.mock_posts = [
+        poll(
+            multipleChoice=True,
+            options=[{"id": "O1", "text": "Ja", "votes": ["MEMBER_OLIVER"]}, {"id": "O2", "text": "Nei", "votes": []}],
+        )
+    ]
+    await call(svc, "Nei")
+    svc.vote_poll.assert_awaited_once_with("POLL_V", "O2", "MEMBER_OLIVER", True)
+
+
+@pytest.mark.parametrize("reply", [{}, {"poll": {"options": [{"id": "O1", "votes": []}]}}, None])
+async def test_unconfirmed_vote_is_an_error(svc, reply):
+    svc.vote_poll = AsyncMock(return_value=reply)
+    with pytest.raises(ToolError, match="bekreftet ikke"):
+        await call(svc, "Ja")
+
+
+async def test_real_service_puts_vote_with_bearer(service):
+    from unittest.mock import MagicMock
+
+    resp = MagicMock(status=200, json=AsyncMock(return_value={"poll": {}}))
+    ctx = MagicMock(__aenter__=AsyncMock(return_value=resp), __aexit__=AsyncMock(return_value=False))
+    client = service._client
+    client.token, client.api_url, client.auth_headers = (
+        "t",
+        "https://api.spond.com/core/v1/",
+        {"Authorization": "Bearer t"},
+    )
+    client.clientsession = MagicMock(put=MagicMock(return_value=ctx))
+    await service.vote_poll("P", "O", "M", False)
+    client.clientsession.put.assert_called_once_with(
+        "https://api.spond.com/core/v1/posts/P/poll/vote/O/M",
+        headers={"Authorization": "Bearer t"},
+        json={"value": False},
+    )
 
 
 # --- RFC-028 verifier (port of libs/attest) ---

@@ -152,10 +152,17 @@ class SpondService:
         )
         return result
 
-    async def vote_poll(self, post_id: str, option_id: str, member_id: str) -> None:
-        # shortcut: Spond's vote endpoint is not in the spond library (1.2.1) or any public client, and
-        # was not captured without casting a real vote; refuse until it is (home-cuj1).
-        raise ToolError("Jeg kan ikke stemme i Spond ennå. Bruk Spond-appen.")
+    async def vote_poll(self, post_id: str, option_id: str, member_id: str, value: bool = True) -> dict:
+        """PUT core/v1/posts/{post}/poll/vote/{option}/{member} (Spond web app; confirmed by a HAR 2026-12-05).
+        value=False removes the vote. Returns the updated post."""
+        client = self._client
+        if not client.token:
+            await client.login()
+        url = f"{client.api_url}posts/{post_id}/poll/vote/{option_id}/{member_id}"
+        async with client.clientsession.put(url, headers=client.auth_headers, json={"value": value}) as r:
+            if r.status != 200:
+                raise RuntimeError(f"Spond svarte {r.status} på stemmen")
+            return await r.json()
 
     async def find_member_id(self, kid_name: str) -> str | None:
         family = await self.resolve_family_members()
@@ -1521,7 +1528,7 @@ async def handle_vote_poll(service: SpondService, poll_id: str, option: str, mem
     poll = post["poll"]
     question = oneline(poll.get("question"))
     due = parse_timestamp(poll.get("dueBy") or "")
-    if poll.get("expired") or (due and due < datetime.now(UTC)):
+    if poll.get("expired") or (due and due < datetime.now(UTC)) or (poll.get("dueBy") and not due):
         raise ToolError(f"Avstemningen «{question}» er stengt.")
     member_id = await service.find_member_id(member)
     if not member_id or member_id not in (poll.get("behalfOfIds") or []):
@@ -1539,9 +1546,39 @@ async def handle_vote_poll(service: SpondService, poll_id: str, option: str, mem
     done = f"Stemte «{text}» for {member} i «{question}»"
     if member_id in {voter_id(v) for v in chosen.get("votes") or []}:
         return done + " (stemmen var allerede registrert)."
-    await service.vote_poll(poll_id, chosen.get("id", ""), member_id)
-    service.clear_cache()
-    logger.info("vote_poll: member %s voted on post %s", member_id, poll_id)
+    single = not poll.get("multipleChoice")
+
+    def votes_of(post: Any) -> dict:
+        after = post.get("poll") if isinstance(post, dict) else None
+        return {
+            o.get("id"): member_id in {voter_id(v) for v in o.get("votes") or []}
+            for o in (after or {}).get("options") or []
+        }
+
+    try:
+        voted = votes_of(await service.vote_poll(poll_id, chosen.get("id", ""), member_id, True))
+    except Exception:
+        logger.exception("vote_poll: PUT failed on post %s", poll_id)
+        raise ToolError("Spond tok ikke imot stemmen. Sjekk avstemningen i Spond-appen.") from None
+    finally:
+        service.clear_cache()
+    if not voted.get(chosen.get("id")):
+        logger.error("vote_poll: Spond did not confirm the vote on post %s", poll_id)
+        raise ToolError("Spond bekreftet ikke stemmen. Sjekk avstemningen i Spond-appen.")
+    # Single choice: Spond's replace behaviour is unknown, so remove an old vote only if it is still there.
+    for old in [o for o in options if single and o is not chosen and voted.get(o.get("id"))]:
+        stuck = ToolError(
+            f"Stemte «{text}» for {member}, men den gamle stemmen «{oneline(old.get('text'))}» står fortsatt. "
+            "Fjern den i Spond-appen."
+        )
+        try:
+            voted = votes_of(await service.vote_poll(poll_id, old.get("id", ""), member_id, False))
+        except Exception:
+            logger.exception("vote_poll: unvote failed on post %s", poll_id)
+            raise stuck from None
+        if voted.get(old.get("id")) or not voted.get(chosen.get("id")):
+            raise stuck
+    logger.info("vote_poll: member %s… voted on post %s", member_id[:4], poll_id)
     return done + "."
 
 
