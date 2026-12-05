@@ -37,7 +37,7 @@ group and an RFC-028 token (`X-Varden-Attest`, key `ATTEST_KEYS`) from a parent 
 `CONTACTS_JSON`, signed in a 1:1 chat; anything else gets the refusal sentence. Group chats are
 refused for now (no check of the parent's own text yet). The vote is
 `PUT core/v1/posts/{post}/poll/vote/{option}/{member}` with `{"value": true}` (from the Spond web app; not in the
-spond library). On a single-choice poll the earlier vote is removed first, and every vote is checked against the
+spond library). On a single-choice poll it votes first and removes the earlier vote only if Spond still shows it; every step is checked against the
 post Spond returns.
 
 All tools except `respond_to_event` and `vote_poll` are read-only. Chat history, `get_updates` and post comments use

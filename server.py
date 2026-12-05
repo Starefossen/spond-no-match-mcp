@@ -1528,7 +1528,7 @@ async def handle_vote_poll(service: SpondService, poll_id: str, option: str, mem
     poll = post["poll"]
     question = oneline(poll.get("question"))
     due = parse_timestamp(poll.get("dueBy") or "")
-    if poll.get("expired") or (due and due < datetime.now(UTC)):
+    if poll.get("expired") or (due and due < datetime.now(UTC)) or (poll.get("dueBy") and not due):
         raise ToolError(f"Avstemningen «{question}» er stengt.")
     member_id = await service.find_member_id(member)
     if not member_id or member_id not in (poll.get("behalfOfIds") or []):
@@ -1547,21 +1547,37 @@ async def handle_vote_poll(service: SpondService, poll_id: str, option: str, mem
     if member_id in {voter_id(v) for v in chosen.get("votes") or []}:
         return done + " (stemmen var allerede registrert)."
     single = not poll.get("multipleChoice")
-    if single:
-        # Single choice: Spond's replace behaviour is unknown, so remove the earlier vote first.
-        for o in options:
-            if o is not chosen and member_id in {voter_id(v) for v in o.get("votes") or []}:
-                await service.vote_poll(poll_id, o.get("id", ""), member_id, False)
-    post = await service.vote_poll(poll_id, chosen.get("id", ""), member_id, True)
-    service.clear_cache()
-    after = (post or {}).get("poll") if isinstance(post, dict) else None
-    voted = {
-        o.get("id"): member_id in {voter_id(v) for v in o.get("votes") or []}
-        for o in (after or {}).get("options") or []
-    }
-    if not voted.get(chosen.get("id")) or (single and sum(voted.values()) != 1):
+
+    def votes_of(post: Any) -> dict:
+        after = post.get("poll") if isinstance(post, dict) else None
+        return {
+            o.get("id"): member_id in {voter_id(v) for v in o.get("votes") or []}
+            for o in (after or {}).get("options") or []
+        }
+
+    try:
+        voted = votes_of(await service.vote_poll(poll_id, chosen.get("id", ""), member_id, True))
+    except Exception:
+        logger.exception("vote_poll: PUT failed on post %s", poll_id)
+        raise ToolError("Spond tok ikke imot stemmen. Sjekk avstemningen i Spond-appen.") from None
+    finally:
+        service.clear_cache()
+    if not voted.get(chosen.get("id")):
         logger.error("vote_poll: Spond did not confirm the vote on post %s", poll_id)
         raise ToolError("Spond bekreftet ikke stemmen. Sjekk avstemningen i Spond-appen.")
+    # Single choice: Spond's replace behaviour is unknown, so remove an old vote only if it is still there.
+    for old in [o for o in options if single and o is not chosen and voted.get(o.get("id"))]:
+        stuck = ToolError(
+            f"Stemte «{text}» for {member}, men den gamle stemmen «{oneline(old.get('text'))}» står fortsatt. "
+            "Fjern den i Spond-appen."
+        )
+        try:
+            voted = votes_of(await service.vote_poll(poll_id, old.get("id", ""), member_id, False))
+        except Exception:
+            logger.exception("vote_poll: unvote failed on post %s", poll_id)
+            raise stuck from None
+        if voted.get(old.get("id")) or not voted.get(chosen.get("id")):
+            raise stuck
     logger.info("vote_poll: member %s… voted on post %s", member_id[:4], poll_id)
     return done + "."
 

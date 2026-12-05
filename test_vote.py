@@ -103,15 +103,49 @@ async def test_digest_drops_poll_after_vote(svc):
     assert "POLL_V" not in after.split("Svar trengs:", 1)[1].split("\n\n", 1)[0]
 
 
-async def test_single_choice_removes_earlier_vote_first(svc):
+async def test_single_choice_votes_first_then_removes_old_if_still_there(svc):
     svc.mock_posts = [
         poll(options=[{"id": "O1", "text": "Ja", "votes": ["MEMBER_OLIVER"]}, {"id": "O2", "text": "Nei", "votes": []}])
     ]
     await call(svc, "Nei")
     assert [c.args for c in svc.vote_poll.await_args_list] == [
-        ("POLL_V", "O1", "MEMBER_OLIVER", False),
         ("POLL_V", "O2", "MEMBER_OLIVER", True),
+        ("POLL_V", "O1", "MEMBER_OLIVER", False),
     ]
+
+
+async def test_single_choice_replaced_by_spond_needs_no_unvote(svc):
+    svc.mock_posts = [
+        poll(options=[{"id": "O1", "text": "Ja", "votes": ["MEMBER_OLIVER"]}, {"id": "O2", "text": "Nei", "votes": []}])
+    ]
+    replaced = poll(
+        options=[{"id": "O1", "text": "Ja", "votes": []}, {"id": "O2", "text": "Nei", "votes": ["MEMBER_OLIVER"]}]
+    )
+    svc.vote_poll = AsyncMock(return_value=replaced)
+    await call(svc, "Nei")
+    svc.vote_poll.assert_awaited_once_with("POLL_V", "O2", "MEMBER_OLIVER", True)
+
+
+async def test_partial_failure_says_what_state_it_is_in(svc):
+    svc.mock_posts = [
+        poll(options=[{"id": "O1", "text": "Ja", "votes": ["MEMBER_OLIVER"]}, {"id": "O2", "text": "Nei", "votes": []}])
+    ]
+    both = poll(
+        options=[
+            {"id": "O1", "text": "Ja", "votes": ["MEMBER_OLIVER"]},
+            {"id": "O2", "text": "Nei", "votes": ["MEMBER_OLIVER"]},
+        ]
+    )
+    svc.vote_poll = AsyncMock(side_effect=[both, RuntimeError("500")])
+    with pytest.raises(ToolError, match="Stemte «Nei» for Oliver, men den gamle stemmen «Ja» står fortsatt"):
+        await call(svc, "Nei")
+
+
+async def test_unparseable_due_by_refuses(svc):
+    svc.mock_posts = [poll(dueBy="snart")]
+    with pytest.raises(ToolError, match="stengt"):
+        await call(svc, "Ja")
+    svc.vote_poll.assert_not_awaited()
 
 
 async def test_multiple_choice_keeps_other_votes(svc):
@@ -130,18 +164,6 @@ async def test_unconfirmed_vote_is_an_error(svc, reply):
     svc.vote_poll = AsyncMock(return_value=reply)
     with pytest.raises(ToolError, match="bekreftet ikke"):
         await call(svc, "Ja")
-
-
-async def test_single_choice_with_two_votes_after_is_an_error(svc):
-    both = poll(
-        options=[
-            {"id": "O1", "text": "Ja", "votes": ["MEMBER_OLIVER"]},
-            {"id": "O2", "text": "Nei", "votes": ["MEMBER_OLIVER"]},
-        ]
-    )
-    svc.vote_poll = AsyncMock(return_value=both)
-    with pytest.raises(ToolError, match="bekreftet ikke"):
-        await call(svc, "Nei")
 
 
 async def test_real_service_puts_vote_with_bearer(service):
