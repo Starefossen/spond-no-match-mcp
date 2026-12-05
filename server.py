@@ -152,10 +152,17 @@ class SpondService:
         )
         return result
 
-    async def vote_poll(self, post_id: str, option_id: str, member_id: str) -> None:
-        # shortcut: Spond's vote endpoint is not in the spond library (1.2.1) or any public client, and
-        # was not captured without casting a real vote; refuse until it is (home-cuj1).
-        raise ToolError("Jeg kan ikke stemme i Spond ennå. Bruk Spond-appen.")
+    async def vote_poll(self, post_id: str, option_id: str, member_id: str, value: bool = True) -> dict:
+        """PUT core/v1/posts/{post}/poll/vote/{option}/{member} (Spond web app; confirmed by a HAR 2026-12-05).
+        value=False removes the vote. Returns the updated post."""
+        client = self._client
+        if not client.token:
+            await client.login()
+        url = f"{client.api_url}posts/{post_id}/poll/vote/{option_id}/{member_id}"
+        async with client.clientsession.put(url, headers=client.auth_headers, json={"value": value}) as r:
+            if r.status != 200:
+                raise RuntimeError(f"Spond svarte {r.status} på stemmen")
+            return await r.json()
 
     async def find_member_id(self, kid_name: str) -> str | None:
         family = await self.resolve_family_members()
@@ -1539,9 +1546,23 @@ async def handle_vote_poll(service: SpondService, poll_id: str, option: str, mem
     done = f"Stemte «{text}» for {member} i «{question}»"
     if member_id in {voter_id(v) for v in chosen.get("votes") or []}:
         return done + " (stemmen var allerede registrert)."
-    await service.vote_poll(poll_id, chosen.get("id", ""), member_id)
+    single = not poll.get("multipleChoice")
+    if single:
+        # Single choice: Spond's replace behaviour is unknown, so remove the earlier vote first.
+        for o in options:
+            if o is not chosen and member_id in {voter_id(v) for v in o.get("votes") or []}:
+                await service.vote_poll(poll_id, o.get("id", ""), member_id, False)
+    post = await service.vote_poll(poll_id, chosen.get("id", ""), member_id, True)
     service.clear_cache()
-    logger.info("vote_poll: member %s voted on post %s", member_id, poll_id)
+    after = (post or {}).get("poll") if isinstance(post, dict) else None
+    voted = {
+        o.get("id"): member_id in {voter_id(v) for v in o.get("votes") or []}
+        for o in (after or {}).get("options") or []
+    }
+    if not voted.get(chosen.get("id")) or (single and sum(voted.values()) != 1):
+        logger.error("vote_poll: Spond did not confirm the vote on post %s", poll_id)
+        raise ToolError("Spond bekreftet ikke stemmen. Sjekk avstemningen i Spond-appen.")
+    logger.info("vote_poll: member %s… voted on post %s", member_id[:4], poll_id)
     return done + "."
 
 
