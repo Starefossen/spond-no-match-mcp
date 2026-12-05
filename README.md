@@ -20,7 +20,6 @@ An [MCP](https://modelcontextprotocol.io/) server for managing kids' sports acti
 | `get_event_details`   | Full details for a specific event (location, description, RSVP) |
 | `get_attendance`      | Show which events are missing responses for your kids           |
 | `respond_to_event`    | Accept or decline an event for a family member                  |
-| `auto_accept`         | Watcher only: accept unanswered events by member id, return parent lines |
 | `vote_poll`           | Vote on an open poll for a kid (attested parent, 1:1 chat only) |
 | `search_events`       | Search upcoming events by text in title or description          |
 | `get_updates`         | What's new (the app's notification feed): posts, comments, mentions, event changes; filter by group and `since_hours` |
@@ -39,7 +38,7 @@ group and an RFC-028 token (`X-Varden-Attest`, key `ATTEST_KEYS`) from a parent 
 refused for now (no check of the parent's own text yet). The Spond vote endpoint is not in the
 spond library (1.2.1) or any public client, so the actual write refuses until it is captured.
 
-All tools except `respond_to_event`, `vote_poll` and `auto_accept` are read-only. Chat history, `get_updates` and post comments use
+All tools except `respond_to_event` and `vote_poll` are read-only. Chat history, `get_updates` and post comments use
 Spond endpoints the `spond` library does not wrap (`GET {chat_url}/chats/{id}/messages`, `GET /core/v1/activities`);
 these are plain GETs and do not mark anything as read.
 
@@ -230,22 +229,31 @@ mise run test:mcp
 
 MIT
 
-## Auto-accept (`auto_accept`)
+## Auto-accept (`POST /api/autoaccept/run`)
 
-Called every 2 h (07-21) by Varden's model-free watcher (`apps/varden/config/scripts/spond-autoaccept.sh`).
-One `get_events` call for the next 7 days. For each event in a kid's own group (`KIDS_CONFIG.groups`) it accepts
-each member id from `KIDS_CONFIG.member_ids` (family.yaml `spond_member_ids`) that is both in
-`responses.unansweredIds` and in `behalfOfIds`. Never by name. It does not accept, and returns a parent line instead, when:
+Not an MCP tool: mcpauth group `autoaccept` only (key `spond-autoaccept`), so Varden's model cannot call it.
+Called every 2 h (07-21) by Varden's model-free watcher (`apps/varden/config/scripts/spond-autoaccept.sh`) with
+`{"known": [event ids answered before]}` (mandatory). One fresh `get_events` call (no cache) for 30 days: answered
+events go into the record, only events at most 7 days ahead are accepted. For each event in a kid's own group
+(`KIDS_CONFIG.groups`, never an empty group name) it accepts each member id from `KIDS_CONFIG.member_ids`
+(family.yaml `spond_member_ids`) that is both in `responses.unansweredIds` and in `behalfOfIds`. Never by name.
+It does not accept, and returns a parent line instead, when:
 
 - any family member already answered (accepted, declined, waiting list, unconfirmed): skipped silently;
-- the event id is in `known` (the watcher's record of events answered before; Spond resets answers when an event moves);
+- the event id is in `known` (Spond resets answers when an event moves); the notice is keyed on id and `updated`,
+  so a second move notifies again;
 - dugnad or volunteer work (heading/description words, or `tasks`): a suggestion naming the parent who looks free;
-- a top-level field not seen before (`KNOWN_FIELDS`): fail closed;
-- paid wording in heading or description (`betal`, `pris`, `kr`, `kontingent`, `egenandel`, `Vipps`). Spond has no
-  price field, not even on a paid event, so this text rule is the only paid signal;
+- a top-level field not seen before (`KNOWN_FIELDS`): fail closed, the line names the field;
+- paid wording in heading or description (betal*, pris/prisen/priser, kr, kroner, `100,-`, *kontingent*, *avgift*,
+  egenandel*, innbetaling, forhåndsbetaling, vipps*, faktura, billett). Spond has no price field, not even on a
+  paid event, so this text rule is the only paid signal;
 - an overlapping Spond event the kid accepted or has not answered;
-- an overlapping timed event in the family iCal (`CALENDAR_URL`). All-day events block only if the title
-  clearly means away (ferie, reise, bortreist, hytte, tur, utenlands, fly, leir); birthdays and the like do not;
-- the calendar cannot be read: nothing is accepted, one line per day.
+- an overlapping timed event in the family iCal (`CALENDAR_URL`), unless it is the calendar copy of the same
+  activity (min-side's `sameEvent`: same title without the kid's name within 15 min, or same category with start
+  and end within 15 min when the title names only this kid). All-day events block only if the title clearly means
+  away (ferie, reise, bortreist, hytte, tur, utenlands, fly, leir);
+- the calendar cannot be read or is not an iCal feed: nothing is accepted, one line per day. One bad calendar
+  event is skipped; RRULE (also date-only UNTIL), EXDATE, DURATION and RECURRENCE-ID are handled.
 
-Setup: `mise run configure:calendar` copies `calendar-feed` from `skjerm`.
+Setup: `mise run configure:calendar` copies `calendar-feed` from `skjerm`; the key comes from
+`mise run mcp:caller:provision -- spond-autoaccept spond` in `apps/varden`.

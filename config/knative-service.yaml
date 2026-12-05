@@ -134,6 +134,13 @@ spec:
               items:
               - key: fleet-spond
                 path: exercise/fleet-spond
+          # The auto-accept watcher's own key (POST /api/autoaccept/run, group autoaccept; home-uo2z).
+          - secret:
+              name: mcp-auth-token
+              optional: true
+              items:
+              - key: spond-autoaccept
+                path: autoaccept/spond-autoaccept
           - configMap:
               name: spond-jwks
               items:

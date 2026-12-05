@@ -7,7 +7,6 @@ again an event the watcher's record says we saw answered (Spond resets answers
 when an event moves).
 """
 
-import json
 import logging
 import os
 import re
@@ -23,6 +22,8 @@ from server import LOCAL_TZ, WEEKDAYS_NO, fuzzy_match_group, parse_timestamp
 logger = logging.getLogger(__name__)
 
 DAYS = 7
+# Listed further than DAYS so events answered early are in the record before they come into the window.
+LIST_DAYS = 30
 
 # Every top-level event field seen in live Spond JSON (193 listed events and a paid event's GET, 2026-12-05). A new
 # field may mean payment or something else we do not understand: fail closed.
@@ -36,11 +37,23 @@ KNOWN_FIELDS = frozenset(
 ANSWERED = ("acceptedIds", "declinedIds", "waitinglistIds", "unconfirmedIds")
 # Spond has no price field, not even on a paid event (HAR 2026-12-05), so paid means these words.
 PAID = re.compile(
-    r"(?i)\b(betal\w*|vipps|egenandel|kontingent|påmeldingsavgift|pris|kr|nok|\d+\s*(kr|nok)|kr\.?\s*\d+)\b"
+    r"(?i)(\b(betal\w*|innbetal\w*|forhåndsbetal\w*|vipps\w*|egenandel\w*|\w*kontingent\w*|\w*avgift\w*|pris|prisen|priser"
+    r"|kr|kroner|faktura\w*|billett\w*)\b|\b\d+\s*(kr|nok)\b|\bkr\.?\s*\d|\b\d+,-)"
 )
 VOLUNTEER = re.compile(r"(?i)(dugnad|kiosk|vakt\b|ryddehjelp|ballhenter|sjåfør|kjøring|frivillig)")
 # An all-day family calendar event blocks only if its title clearly means the family is away.
 AWAY = re.compile(r"(?i)(ferie|reise|bortreist|borte|hytt|utenlands|\btur\b|\w+tur\b|fly\b|leir)")
+
+
+CATEGORIES = [
+    {"bursdag", "fyller", "jubileum"},
+    {"ferie", "fri", "fridag", "planleggingsdag", "høstferie", "vinterferie", "juleferie", "påskeferie", "sommerferie"},
+    {"skole", "skolen", "sfo", "foreldremøte", "utviklingssamtale", "lekser", "barnehage", "barnehagen"},
+    {"korps", "korpsøvelse", "kor", "musikk", "piano", "gitar", "konsert", "kulturskole", "kulturskolen"},
+    {"middag", "lunsj", "frokost", "mat", "kafe", "pizza"},
+    {"trening", "fotball", "håndball", "svømming", "kamp", "cup", "turn", "ski", "dans", "klatring", "speider"}
+    | {"turnering", "fotballtrening", "håndballtrening", "svømmetrening"},
+]
 
 
 @dataclass
@@ -74,46 +87,87 @@ def _parse_dt(prop: str, value: str) -> tuple[datetime, bool]:
     return datetime.strptime(value[:15], "%Y%m%dT%H%M%S").replace(tzinfo=tz), False
 
 
+def _duration(value: str) -> timedelta:
+    m = re.fullmatch(r"P(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?", value.strip())
+    if not m:
+        raise ValueError("bad DURATION")
+    w, d, h, mi, sec = (int(x or 0) for x in m.groups())
+    return timedelta(weeks=w, days=d, hours=h, minutes=mi, seconds=sec)
+
+
 def parse_ical(text: str, start: datetime, end: datetime) -> list[CalEvent]:
-    """Events overlapping [start, end); RRULE and EXDATE expanded.
-    shortcut: RECURRENCE-ID overrides are ignored (the series slot still counts), upgrade if that blocks wrongly."""
+    """Events overlapping [start, end); RRULE, EXDATE, DURATION and RECURRENCE-ID handled.
+    Not an iCal feed raises ValueError (calendar down); one bad event is skipped."""
     lines = re.sub(r"\r?\n[ \t]", "", text).splitlines()
-    out: list[CalEvent] = []
+    if not lines or lines[0].strip() != "BEGIN:VCALENDAR":
+        raise ValueError("not an iCal feed")
+    raw: list[dict] = []
     ev: dict | None = None
     for line in lines:
         if line == "BEGIN:VEVENT":
-            ev = {"ex": []}
+            ev = {"ex": [], "props": []}
         elif line == "END:VEVENT" and ev is not None:
-            out.extend(_expand(ev, start, end))
+            raw.append(ev)
             ev = None
         elif ev is not None and ":" in line:
-            prop, value = line.split(":", 1)
-            name = prop.split(";")[0].upper()
-            if name in ("DTSTART", "DTEND"):
-                ev[name] = _parse_dt(prop, value)
-            elif name == "SUMMARY":
-                ev["title"] = value.replace("\\,", ",").strip()
-            elif name == "RRULE":
-                ev["rrule"] = value
-            elif name == "EXDATE":
-                ev["ex"] += [_parse_dt(prop, v)[0] for v in value.split(",")]
-            elif name == "RECURRENCE-ID":
-                ev["override"] = True
-            elif name == "STATUS":
-                ev["status"] = value
+            ev["props"].append(line.split(":", 1))
+    events, overrides = [], {}
+    for ev in raw:
+        try:
+            for prop, value in ev["props"]:
+                name = prop.split(";")[0].upper()
+                if name in ("DTSTART", "DTEND", "RECURRENCE-ID"):
+                    ev[name] = _parse_dt(prop, value)
+                elif name == "DURATION":
+                    ev["DURATION"] = _duration(value)
+                elif name == "SUMMARY":
+                    ev["title"] = value.replace("\\,", ",").strip()
+                elif name in ("RRULE", "UID", "STATUS"):
+                    ev[name] = value.strip()
+                elif name == "EXDATE":
+                    ev["ex"] += [_parse_dt(prop, v)[0] for v in value.split(",")]
+        except ValueError:
+            continue
+        if "RECURRENCE-ID" in ev:
+            overrides.setdefault(ev.get("UID", ""), []).append(ev)
+        events.append(ev)
+    out: list[CalEvent] = []
+    for ev in events:
+        if "RECURRENCE-ID" not in ev:
+            ev["ex"] += [o["RECURRENCE-ID"][0] for o in overrides.get(ev.get("UID", ""), []) if "UID" in ev]
+        try:
+            out.extend(_expand(ev, start, end))
+        except (ValueError, TypeError, OverflowError) as e:
+            logger.warning("autoaccept: skipped a calendar event: %s", type(e).__name__)
     return out
 
 
+def _rrule(rule: str, all_day: bool) -> str:
+    # DTSTART is tz-aware, so dateutil wants UNTIL in UTC; date-only UNTIL means the end of that day.
+    def fix(m: re.Match) -> str:
+        v = m.group(1)
+        if re.fullmatch(r"\d{8}", v):
+            return f"UNTIL={v}T235959Z"
+        return f"UNTIL={v}" if v.endswith("Z") else f"UNTIL={v[:15]}Z"
+
+    return re.sub(r"UNTIL=([0-9TZ]+)", fix, rule)
+
+
 def _expand(ev: dict, start: datetime, end: datetime) -> list[CalEvent]:
-    if "DTSTART" not in ev or ev.get("override") or ev.get("status") == "CANCELLED":
+    if "DTSTART" not in ev or ev.get("STATUS") == "CANCELLED":
         return []
     s, all_day = ev["DTSTART"]
-    e = ev["DTEND"][0] if "DTEND" in ev else s + (timedelta(days=1) if all_day else timedelta(0))
+    if "DTEND" in ev:
+        e = ev["DTEND"][0]
+    elif "DURATION" in ev:
+        e = s + ev["DURATION"]
+    else:
+        e = s + (timedelta(days=1) if all_day else timedelta(0))
     dur = e - s
     starts = [s]
-    if "rrule" in ev:
+    if "RRULE" in ev and "RECURRENCE-ID" not in ev:
         rs = rruleset()
-        rs.rrule(rrulestr(ev["rrule"], dtstart=s, ignoretz=False))
+        rs.rrule(rrulestr(_rrule(ev["RRULE"], all_day), dtstart=s, ignoretz=False))
         for x in ev["ex"]:
             rs.exdate(x)
         starts = rs.between(start - dur - timedelta(days=1), end, inc=True)
@@ -121,8 +175,46 @@ def _expand(ev: dict, start: datetime, end: datetime) -> list[CalEvent]:
     return [CalEvent(title, x, x + dur, all_day) for x in starts if _overlaps(x, x + dur, start, end)]
 
 
-def calendar_blocks(cal: list[CalEvent], s: datetime, e: datetime) -> CalEvent | None:
+def _words(title: str) -> list[str]:
+    return re.findall(r"[\wæøå]+", title.lower())
+
+
+def _key(title: str, kid: str) -> str:
+    k = kid.lower()
+    return " ".join(w for w in _words(title) if w != k and w.removesuffix("s") != k)
+
+
+def _category(title: str) -> int:
+    for i, c in enumerate(CATEGORIES):
+        for w in _words(title):
+            if w in c or (len(w) > 8 and any(len(x) > 3 and w.endswith(x) for x in c)):
+                return i
+    return -1
+
+
+def same_event(heading: str, s: datetime, e: datetime, c: "CalEvent", kid: str, kids: list[str]) -> bool:
+    """Port of min-side sameEvent: the calendar copy of the kid's Spond activity is not a clash.
+    Same title once the kid's name is out, starting within 15 min; or the same category with start
+    and end within 15 min when the calendar title names this kid and no other kid."""
+    if c.all_day:
+        return False
+    near = lambda a, b: abs(a - b) <= timedelta(minutes=15)  # noqa: E731
+    kh, kc = _key(heading, kid), _key(c.title, kid)
+    if kh and kh == kc and near(s, c.start):
+        return True
+    named = {k for k in kids if any(w == k.lower() or w.removesuffix("s") == k.lower() for w in _words(c.title))}
+    if named != {kid}:
+        return False
+    cat = _category(c.title)
+    return cat >= 0 and cat == _category(heading) and near(s, c.start) and near(e, c.end)
+
+
+def calendar_blocks(
+    cal: list[CalEvent], s: datetime, e: datetime, heading: str = "", kid_names: tuple = (), kids: list[str] = ()
+) -> CalEvent | None:
     for c in cal:
+        if any(same_event(heading, s, e, c, k, list(kids)) for k in kid_names):
+            continue
         if _overlaps(c.start, c.end, s, e) and (not c.all_day or AWAY.search(c.title)):
             return c
     return None
@@ -174,7 +266,9 @@ def plan(
         win = kid_window(ev)
         if ev.get("cancelled") or ev.get("expired") or not win or not (now < win[0] <= now + timedelta(days=DAYS)):
             continue
-        group = ((ev.get("recipients") or {}).get("group") or {}).get("name", "")
+        group = str(((ev.get("recipients") or {}).get("group") or {}).get("name") or "").strip()
+        if not group:
+            continue
         unanswered = set(r.get("unansweredIds") or []) & set(ev.get("behalfOfIds") or [])
         cands = [
             (k, m)
@@ -189,7 +283,8 @@ def plan(
         names = " og ".join(dict.fromkeys(k["name"] for k, _ in cands))
         what = f"Spond: {names}, {ev.get('heading', '').strip()[:60]} {when(s)}"
         if eid in known:
-            say(f"moved:{eid}", f"{what}: endret, og svaret ble nullstilt. Svar selv i Spond.")
+            stamp = re.sub(r"[^0-9A-Za-z]", "", str(ev.get("updated", "")))[:24]
+            say(f"moved:{eid}-{stamp}", f"{what}: endret, og svaret ble nullstilt. Svar selv i Spond.")
             continue
         text = f"{ev.get('heading', '')} {ev.get('description', '')}"
         tasks = ev.get("tasks") or {}
@@ -202,8 +297,9 @@ def plan(
                 who = "Ingen av dere ser ledige ut"
             say(f"dugnad:{eid}", f"{what}: dugnad/oppgave, meldes ikke på automatisk. {who}.")
             continue
-        if set(ev) - KNOWN_FIELDS:
-            say(f"unknown:{eid}", f"{what}: ukjent felt i Spond, meld på selv.")
+        if unknown := sorted(set(ev) - KNOWN_FIELDS):
+            field = re.sub(r"[^A-Za-z0-9]", "", unknown[0])[:40] or "x"
+            say(f"unknown:{eid}-{field}", f"{what}: ukjent felt «{field}» i Spond, meld på selv.")
             continue
         if PAID.search(text):
             say(f"paid:{eid}", f"{what}: koster trolig penger, meld på selv.")
@@ -233,7 +329,8 @@ def plan(
                 )
                 cal_down_said = True
             continue
-        if c := calendar_blocks(cal, s, t):
+        kid_names = tuple(dict.fromkeys(k["name"] for k, _ in cands))
+        if c := calendar_blocks(cal, s, t, ev.get("heading", ""), kid_names, [k["name"] for k in kids]):
             say(f"cal:{eid}", f"{what}: kolliderer med «{c.title[:40]}» i familiekalenderen. Svar selv.")
             continue
         accept += [(eid, m) for _, m in cands]
@@ -257,16 +354,16 @@ async def fetch_calendar(url: str, start: datetime, end: datetime) -> list[CalEv
         return None
 
 
-async def run(service, known: str = "", dry_run: bool = False) -> str:
-    """The auto_accept tool: one Spond listing, the plan, then the accepts by member id."""
+async def run(service, known: list[str], dry_run: bool = False) -> dict:
+    """POST /api/autoaccept/run: one fresh Spond listing (no cache, so a parent's answer a minute
+    ago is seen), the plan, then the accepts by member id."""
     now = datetime.now(UTC)
-    events = await service.get_events(days=DAYS)
+    events = await service._client.get_events(min_start=now, max_end=now + timedelta(days=LIST_DAYS), max_events=200)
     if not isinstance(events, list) or not all(isinstance(e, dict) for e in events):
         raise ValueError("Spond events answer is not a list")
     cal = await fetch_calendar(os.environ.get("CALENDAR_URL", ""), now, now + timedelta(days=DAYS + 1))
     parents = [p.strip() for p in os.environ.get("PARENT_NAMES", "").split(",") if p.strip()]
-    known_ids = {k for k in known.split(",") if k}
-    p = plan(events, service._kids, cal, known_ids, parents, now)
+    p = plan(events, service._kids, cal, set(known), parents, now)
     done: list[str] = []
     for eid, mid in p["accept"]:
         if not dry_run:
@@ -274,7 +371,4 @@ async def run(service, known: str = "", dry_run: bool = False) -> str:
             logger.info("autoaccept: accepted event %s member %s…", eid, mid[:4])
         done.append(eid)
     done = list(dict.fromkeys(done))
-    return json.dumps(
-        {"accept": done, "answered": p["answered"] + done, "notify": p["notify"], "dry_run": dry_run},
-        ensure_ascii=False,
-    )
+    return {"accept": done, "answered": p["answered"] + done, "notify": p["notify"], "dry_run": dry_run}

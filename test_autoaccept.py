@@ -1,6 +1,5 @@
 """Guards of the auto-accept rule (home-uo2z); one test per guard."""
 
-import json
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock
 
@@ -134,7 +133,8 @@ def test_parse_ical_expands_rrule_and_exdate():
 def service(events=None, fail=False):
     svc = MagicMock()
     svc._kids = KIDS
-    svc.get_events = AsyncMock(side_effect=RuntimeError("401") if fail else None, return_value=events or [])
+    svc.get_events = AsyncMock(return_value=[])
+    svc._client.get_events = AsyncMock(side_effect=RuntimeError("401") if fail else None, return_value=events or [])
     svc.change_response = AsyncMock(return_value={})
     return svc
 
@@ -147,19 +147,177 @@ def calendar(monkeypatch):
 
 async def test_run_accepts_by_member_id_and_records(calendar):
     svc = service([event()])
-    out = json.loads(await autoaccept.run(svc))
+    out = await autoaccept.run(svc, [])
     svc.change_response.assert_awaited_once_with("E1", "M_EMMA", True)
     assert out["accept"] == ["E1"] and out["answered"] == ["E1"]
 
 
+async def test_run_lists_fresh_30_days_not_the_cache(calendar):
+    svc = service([event()])
+    await autoaccept.run(svc, [])
+    svc.get_events.assert_not_awaited()
+    kw = svc._client.get_events.await_args.kwargs
+    assert kw["max_end"] - kw["min_start"] == timedelta(days=30)
+
+
+def test_answered_beyond_seven_days_is_recorded_but_not_accepted():
+    far = event("E5", start=20 * 24, responses={"acceptedIds": ["M_EMMA"]})
+    p = run_plan([far, event("E6", start=20 * 24)])
+    assert p["answered"] == ["E5"] and p["accept"] == []
+
+
 async def test_run_dry_run_changes_nothing(calendar):
     svc = service([event()])
-    await autoaccept.run(svc, dry_run=True)
+    await autoaccept.run(svc, [], dry_run=True)
     svc.change_response.assert_not_awaited()
 
 
 async def test_spond_error_takes_no_action(calendar):
     svc = service(fail=True)
     with pytest.raises(RuntimeError):
-        await autoaccept.run(svc)
+        await autoaccept.run(svc, [])
     svc.change_response.assert_not_awaited()
+
+
+def test_calendar_copy_of_the_same_activity_does_not_block():
+    s, e = NOW + timedelta(hours=30), NOW + timedelta(hours=31.5)
+    assert run_plan([event()], [CalEvent("Emma trening", s, e, False)])["accept"] == [("E1", "M_EMMA")]
+    near = [CalEvent("Emmas fotball", s + timedelta(minutes=10), e - timedelta(minutes=5), False)]
+    assert run_plan([event()], near)["accept"] == [("E1", "M_EMMA")]
+    other_kid = [CalEvent("Oliver trening", s, e, False)]
+    assert run_plan([event()], other_kid)["accept"] == []
+
+
+def test_empty_group_name_matches_no_kid():
+    assert run_plan([event(group="")])["accept"] == []
+
+
+def test_second_move_notifies_again():
+    k1 = run_plan([event(updated=1)], known=["E1"])["notify"][0]["key"]
+    k2 = run_plan([event(updated=2)], known=["E1"])["notify"][0]["key"]
+    assert k1.startswith("moved:E1") and k1 != k2
+
+
+def test_unknown_field_notice_names_the_field():
+    n = run_plan([event(payment={})])["notify"][0]
+    assert n["key"] == "unknown:E1-payment" and "«payment»" in n["line"]
+
+
+@pytest.mark.parametrize(
+    "text,paid",
+    [
+        ("Egenandel 200", True),
+        ("Egenandelen dekker buss", True),
+        ("Prisen er 150", True),
+        ("Priser kommer", True),
+        ("Cupavgift", True),
+        ("Treningskontingent for våren", True),
+        ("Innbetaling innen fredag", True),
+        ("Forhåndsbetaling", True),
+        ("Koster 100 kroner", True),
+        ("Inngang 50,-", True),
+        ("Vippser til kasserer", True),
+        ("Faktura sendes", True),
+        ("Billetter til kampen", True),
+        ("Ta med nok drikke", False),
+        ("Trening som vanlig", False),
+        ("Kristiansand-tur", False),
+    ],
+)
+def test_paid_words(text, paid):
+    assert bool(autoaccept.PAID.search(text)) is paid
+
+
+CAL = "BEGIN:VCALENDAR\r\n{}END:VCALENDAR\r\n"
+
+
+def vevent(*props):
+    return "BEGIN:VEVENT\r\n" + "".join(p + "\r\n" for p in props) + "END:VEVENT\r\n"
+
+
+def titles(feed):
+    return sorted(
+        (e.title, e.start.strftime("%m-%d %H:%M"), e.end.strftime("%H:%M"))
+        for e in parse_ical(feed, NOW, NOW + timedelta(days=10))
+    )
+
+
+def test_ical_date_only_until_and_one_bad_event_skipped():
+    feed = CAL.format(
+        vevent(
+            "SUMMARY:Piano",
+            "DTSTART;TZID=Europe/Oslo:20261201T170000",
+            "DTEND;TZID=Europe/Oslo:20261201T180000",
+            "RRULE:FREQ=WEEKLY;UNTIL=20261210",
+        )
+        + vevent("SUMMARY:Bad", "DTSTART:garbage")
+        + vevent("SUMMARY:Ok", "DTSTART:20261209T100000Z", "DURATION:PT2H")
+    )
+    assert titles(feed) == [("Ok", "12-09 10:00", "12:00"), ("Piano", "12-08 17:00", "18:00")]
+
+
+def test_ical_recurrence_id_moves_one_occurrence():
+    feed = CAL.format(
+        vevent(
+            "UID:u1",
+            "SUMMARY:Korps",
+            "DTSTART;TZID=Europe/Oslo:20261201T170000",
+            "DTEND;TZID=Europe/Oslo:20261201T180000",
+            "RRULE:FREQ=WEEKLY",
+        )
+        + vevent(
+            "UID:u1",
+            "SUMMARY:Korps",
+            "RECURRENCE-ID;TZID=Europe/Oslo:20261208T170000",
+            "DTSTART;TZID=Europe/Oslo:20261209T190000",
+            "DTEND;TZID=Europe/Oslo:20261209T200000",
+        )
+    )
+    assert titles(feed) == [("Korps", "12-09 19:00", "20:00"), ("Korps", "12-15 17:00", "18:00")]
+
+
+def test_not_an_ical_feed_is_calendar_down():
+    with pytest.raises(ValueError):
+        parse_ical("<html>login</html>", NOW, NOW + timedelta(days=1))
+
+
+@pytest.fixture
+def client(tmp_path, monkeypatch):
+    from starlette.testclient import TestClient
+
+    import main
+    import mcpauth
+
+    for group, name, tok in [("read", "varden", "read-token-xyz-0001"), ("write", "varden", "write-token-xyz-001")]:
+        (tmp_path / group).mkdir()
+        (tmp_path / group / name).write_text(tok + "\n")
+    (tmp_path / "autoaccept").mkdir()
+    (tmp_path / "autoaccept" / "watcher").write_text("autoaccept-token-xyz\n")
+    run = AsyncMock(return_value={"accept": [], "answered": [], "notify": [], "dry_run": False})
+    monkeypatch.setattr(main.auth, "run", run)
+    return TestClient(main.build_app(mcpauth.load(str(tmp_path))), raise_server_exceptions=False), run
+
+
+def test_endpoint_only_for_the_watcher_key(client):
+    c, run = client
+    for tok in ("read-token-xyz-0001", "write-token-xyz-001", "nope"):
+        assert (
+            c.post("/api/autoaccept/run", json={"known": []}, headers={"Authorization": f"Bearer {tok}"}).status_code
+            == 401
+        )
+    assert c.post("/sse", headers={"Authorization": "Bearer autoaccept-token-xyz"}).status_code == 401
+    ok = c.post("/api/autoaccept/run", json={"known": []}, headers={"Authorization": "Bearer autoaccept-token-xyz"})
+    assert ok.status_code == 200 and run.await_count == 1
+
+
+@pytest.mark.parametrize("body", [{}, {"known": "E1,E2"}, {"known": ["bad;id"]}, {"known": [1]}])
+def test_endpoint_requires_known(client, body):
+    c, run = client
+    r = c.post("/api/autoaccept/run", json=body, headers={"Authorization": "Bearer autoaccept-token-xyz"})
+    assert r.status_code == 400 and run.await_count == 0
+
+
+def test_auto_accept_is_not_an_mcp_tool():
+    from server import TOOLS
+
+    assert "auto_accept" not in {t["name"] for t in TOOLS}

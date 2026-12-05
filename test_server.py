@@ -1122,7 +1122,7 @@ class TestToolDefinitions:
         assert "accept" in respond["inputSchema"]["required"]
 
     def test_expected_tool_count(self):
-        assert len(TOOLS) == 15
+        assert len(TOOLS) == 14
 
     def test_tool_names(self):
         names = {t["name"] for t in TOOLS}
@@ -1132,7 +1132,6 @@ class TestToolDefinitions:
             "get_event_details",
             "get_attendance",
             "respond_to_event",
-            "auto_accept",
             "vote_poll",
             "search_events",
             "get_posts",
