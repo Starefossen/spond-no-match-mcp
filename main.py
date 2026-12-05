@@ -133,7 +133,7 @@ async def list_tools() -> list[Tool]:
 
 
 WRITE_TOOLS = frozenset({"respond_to_event", "vote_poll"})
-# RFC-028: tools only an attested parent in a 1:1 chat may call.
+# RFC-028: tools only an attested parent may call, in any chat (Hans 2026-12-05).
 PARENT_TOOLS = frozenset({"vote_poll"})
 verifier = attest.Verifier(os.environ.get("ATTEST_KEYS", ""))
 parents = attest.parent_handles(os.environ.get("CONTACTS_JSON", ""))
@@ -222,7 +222,7 @@ def tier(name: str) -> str:
 
 
 def parent_refusal(name: str, token: object) -> str:
-    """ "" for an attested parent in a 1:1 chat, else the sentence Varden relays. Fails closed."""
+    """ "" for an attested parent in a solo run, else the sentence Varden relays. Fails closed."""
     claims, status = verifier.verify(token if isinstance(token, str) else "", "spond." + name)
     ok = status == "ok" and attest.handle(claims.sender) in parents
     audit.info("audit tool=%s attest=%s parent=%s dm=%s", name, status, ok, claims.dm)
@@ -230,7 +230,7 @@ def parent_refusal(name: str, token: object) -> str:
         return attest.MIXED_REFUSED
     if not ok:
         return attest.REFUSED
-    return "" if claims.dm else attest.GROUP_REFUSED
+    return ""
 
 
 async def run_tool(name: str, arguments: dict | None) -> CallToolResult:

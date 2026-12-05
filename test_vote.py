@@ -286,7 +286,6 @@ ARGS = {"poll_id": "POLL_V", "option": "Ja", "member": "Oliver"}
         (lambda: mint(v4=True, chat="group"), attest.MIXED_REFUSED),
         (lambda: mint(run="mixed", chat="group"), attest.MIXED_REFUSED),
         (lambda: mint(run="mixed"), attest.MIXED_REFUSED),
-        (lambda: mint(run="solo", chat="group"), attest.GROUP_REFUSED),
     ],
 )
 async def test_gate_refuses(gate, token, refusal):
@@ -296,8 +295,8 @@ async def test_gate_refuses(gate, token, refusal):
     gate.vote_poll.assert_not_awaited()
 
 
-@pytest.mark.parametrize("kw", [{"v4": True}, {"run": "solo"}])
-async def test_gate_allows_dm_parent(gate, kw):
+@pytest.mark.parametrize("kw", [{"v4": True}, {"run": "solo"}, {"run": "solo", "chat": "group"}])
+async def test_gate_allows_parent(gate, kw):
     r = await main.run_tool("vote_poll", {**ARGS, main.ATTEST_ARG: mint(**kw)})
     assert not r.isError and r.content[0].text.startswith("Stemte «Ja» for Oliver")
 
