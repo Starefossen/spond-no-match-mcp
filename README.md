@@ -35,8 +35,10 @@ number) and `member` (a kid in the poll's `behalfOfIds`). It refuses closed poll
 unknown options (listing them), and re-voting the same option is a no-op. It needs the `write`
 group and an RFC-028 token (`X-Varden-Attest`, key `ATTEST_KEYS`) from a parent handle in
 `CONTACTS_JSON`, signed in a 1:1 chat; anything else gets the refusal sentence. Group chats are
-refused for now (no check of the parent's own text yet). The Spond vote endpoint is not in the
-spond library (1.2.1) or any public client, so the actual write refuses until it is captured.
+refused for now (no check of the parent's own text yet). The vote is
+`PUT core/v1/posts/{post}/poll/vote/{option}/{member}` with `{"value": true}` (from the Spond web app; not in the
+spond library). On a single-choice poll the earlier vote is removed first, and every vote is checked against the
+post Spond returns.
 
 All tools except `respond_to_event` and `vote_poll` are read-only. Chat history, `get_updates` and post comments use
 Spond endpoints the `spond` library does not wrap (`GET {chat_url}/chats/{id}/messages`, `GET /core/v1/activities`);
