@@ -20,7 +20,7 @@ An [MCP](https://modelcontextprotocol.io/) server for managing kids' sports acti
 | `get_event_details`   | Full details for a specific event (location, description, RSVP) |
 | `get_attendance`      | Show which events are missing responses for your kids           |
 | `respond_to_event`    | Accept or decline an event for a family member                  |
-| `vote_poll`           | Vote on an open poll for a kid (attested parent, 1:1 chat only) |
+| `vote_poll`           | Vote on an open poll for a kid (attested parent, any chat) |
 | `search_events`       | Search upcoming events by text in title or description          |
 | `get_updates`         | What's new (the app's notification feed): posts, comments, mentions, event changes; filter by group and `since_hours` |
 | `get_family_digest`   | Everything new for the family since `since_hours` (default 24): first «Svar trengs» (open polls not voted in, unanswered invites, reminders, with deadline), then full post and poll bodies (capped 1500 chars), new comments, new chat messages, event changes, reminders, missing replies; grouped by group, newest first; fetch failures show as «Kunne ikke hente …» |
@@ -34,8 +34,8 @@ An [MCP](https://modelcontextprotocol.io/) server for managing kids' sports acti
 number) and `member` (a kid in the poll's `behalfOfIds`). It refuses closed polls and ambiguous or
 unknown options (listing them), and re-voting the same option is a no-op. It needs the `write`
 group and an RFC-028 token (`X-Varden-Attest`, key `ATTEST_KEYS`) from a parent handle in
-`CONTACTS_JSON`, signed in a 1:1 chat; anything else gets the refusal sentence. Group chats are
-refused for now (no check of the parent's own text yet). The vote is
+`CONTACTS_JSON`, in any chat; a mixed group run (another sender may be answered) and anything
+else get the refusal sentence. The vote is
 `PUT core/v1/posts/{post}/poll/vote/{option}/{member}` with `{"value": true}` (from the Spond web app; not in the
 spond library). On a single-choice poll it votes first and removes the earlier vote only if Spond still shows it; every step is checked against the
 post Spond returns.
