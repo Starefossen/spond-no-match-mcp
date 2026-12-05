@@ -24,18 +24,20 @@ logger = logging.getLogger(__name__)
 
 DAYS = 7
 
-# Every top-level event field seen in live Spond JSON (193 events, 2026-12-05). A new
+# Every top-level event field seen in live Spond JSON (193 listed events and a paid event's GET, 2026-12-05). A new
 # field may mean payment or something else we do not understand: fail closed.
 KNOWN_FIELDS = frozenset(
-    "autoAccept autoReminderTime autoReminderType behalfOfIds cancelled cancelledReason clubId clubName "
-    "commentsDisabled createdTime creatorId description endTimestamp expired heading hidden id lastNagged "
-    "location matchEvent maxAccepted meetupPrior meetupTimestamp modifiedFromSeries muted openEnded "
+    "attachments autoAccept autoReminderTime autoReminderType behalfOfIds cancelled cancelledReason clubId clubName "
+    "comments commentsDisabled createdTime creatorId description endTimestamp expired heading hidden id lastNagged "
+    "location matchEvent maxAccepted meetupPrior meetupTimestamp modifiedFromSeries muted openEnded owners "
     "participantsHidden picture recipients registered replyToEmail responses rsvpDate seriesId seriesOrdinal "
     "startTimestamp tasks type updated visibility".split()
 )
 ANSWERED = ("acceptedIds", "declinedIds", "waitinglistIds", "unconfirmedIds")
-# No price field was seen in a year of events, so payment is caught by text and by KNOWN_FIELDS.
-PAID = re.compile(r"(?i)\b(betal\w*|vipps|egenandel|kontingent|påmeldingsavgift|pris|\d+\s*(kr|nok)|kr\.?\s*\d+)\b")
+# Spond has no price field, not even on a paid event (HAR 2026-12-05), so paid means these words.
+PAID = re.compile(
+    r"(?i)\b(betal\w*|vipps|egenandel|kontingent|påmeldingsavgift|pris|kr|nok|\d+\s*(kr|nok)|kr\.?\s*\d+)\b"
+)
 VOLUNTEER = re.compile(r"(?i)(dugnad|kiosk|vakt\b|ryddehjelp|ballhenter|sjåfør|kjøring|frivillig)")
 # An all-day family calendar event blocks only if its title clearly means the family is away.
 AWAY = re.compile(r"(?i)(ferie|reise|bortreist|borte|hytt|utenlands|\btur\b|\w+tur\b|fly\b|leir)")

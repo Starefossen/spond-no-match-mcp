@@ -240,8 +240,9 @@ each member id from `KIDS_CONFIG.member_ids` (family.yaml `spond_member_ids`) th
 - any family member already answered (accepted, declined, waiting list, unconfirmed): skipped silently;
 - the event id is in `known` (the watcher's record of events answered before; Spond resets answers when an event moves);
 - dugnad or volunteer work (heading/description words, or `tasks`): a suggestion naming the parent who looks free;
-- a top-level field not seen before (`KNOWN_FIELDS`): fail closed. No price field appeared in a year of live
-  events, so payment is caught by this and by text (`betal`, `Vipps`, `egenandel`, `kr`, ...);
+- a top-level field not seen before (`KNOWN_FIELDS`): fail closed;
+- paid wording in heading or description (`betal`, `pris`, `kr`, `kontingent`, `egenandel`, `Vipps`). Spond has no
+  price field, not even on a paid event, so this text rule is the only paid signal;
 - an overlapping Spond event the kid accepted or has not answered;
 - an overlapping timed event in the family iCal (`CALENDAR_URL`). All-day events block only if the title
   clearly means away (ferie, reise, bortreist, hytte, tur, utenlands, fly, leir); birthdays and the like do not;
