@@ -22,6 +22,7 @@ from starlette.responses import JSONResponse, PlainTextResponse, Response
 from starlette.routing import Mount, Route
 
 import attest
+import autoaccept
 import mcpauth
 from server import TOOLS, SpondService, ToolError, Unauthorized, handle_tool_call, kid_events, kid_trainings
 
@@ -402,6 +403,36 @@ async def exercise_days(request: Request):
     return JSONResponse({"days": out}, headers={"Cache-Control": "no-store"})
 
 
+KNOWN_ID = re.compile(r"[0-9A-Za-z_]{1,64}")
+
+
+async def autoaccept_run(request: Request):
+    """POST /api/autoaccept/run {"known": [event ids], "dry_run": bool}: the watcher's auto-accept
+    (home-uo2z). mcpauth group "autoaccept" only (the watcher's own key), so Varden's model cannot
+    call it. known is mandatory: without the record a reset event could be accepted again."""
+    try:
+        body = json.loads(await request.body())
+    except ValueError:
+        return PlainTextResponse("bad JSON", status_code=400)
+    known = body.get("known") if isinstance(body, dict) else None
+    if (
+        not isinstance(known, list)
+        or len(known) > 5000
+        or not all(isinstance(k, str) and KNOWN_ID.fullmatch(k) for k in known)
+    ):
+        return PlainTextResponse("known: list of event ids required", status_code=400)
+    dry_run = body.get("dry_run") is True
+    try:
+        out = await auth.run(lambda svc: autoaccept.run(svc, known, dry_run))
+    except Exception as e:
+        logger.warning("autoaccept: %s", type(e).__name__)
+        return PlainTextResponse("Spond unavailable", status_code=503)
+    audit.info(
+        "audit caller=%s tool=autoaccept accepted=%d dry_run=%s", mcpauth.caller() or "-", len(out["accept"]), dry_run
+    )
+    return JSONResponse(out, headers={"Cache-Control": "no-store"})
+
+
 async def health(request: Request):
     return PlainTextResponse("ok")
 
@@ -418,6 +449,10 @@ def build_app(callers: mcpauth.Auth) -> Starlette:
             Route("/health", health),
             Mount("/api/minside", app=callers.require("minside", Starlette(routes=[Route("/today", minside_today)]))),
             Mount("/api/exercise", app=callers.require("exercise", Starlette(routes=[Route("/days", exercise_days)]))),
+            Mount(
+                "/api/autoaccept",
+                app=callers.require("autoaccept", Starlette(routes=[Route("/run", autoaccept_run, methods=["POST"])])),
+            ),
             Mount(
                 "/",
                 # Fail closed: respond_to_event always needs the write group, whatever the env says.

@@ -228,3 +228,32 @@ mise run test:mcp
 ## License
 
 MIT
+
+## Auto-accept (`POST /api/autoaccept/run`)
+
+Not an MCP tool: mcpauth group `autoaccept` only (key `spond-autoaccept`), so Varden's model cannot call it.
+Called every 2 h (07-21) by Varden's model-free watcher (`apps/varden/config/scripts/spond-autoaccept.sh`) with
+`{"known": [event ids answered before]}` (mandatory). One fresh `get_events` call (no cache) for 30 days: answered
+events go into the record, only events at most 7 days ahead are accepted. For each event in a kid's own group
+(`KIDS_CONFIG.groups`, never an empty group name) it accepts each member id from `KIDS_CONFIG.member_ids`
+(family.yaml `spond_member_ids`) that is both in `responses.unansweredIds` and in `behalfOfIds`. Never by name.
+It does not accept, and returns a parent line instead, when:
+
+- any family member already answered (accepted, declined, waiting list, unconfirmed): skipped silently;
+- the event id is in `known` (Spond resets answers when an event moves); the notice is keyed on id and `updated`,
+  so a second move notifies again;
+- dugnad or volunteer work (heading/description words, or `tasks`): a suggestion naming the parent who looks free;
+- a top-level field not seen before (`KNOWN_FIELDS`): fail closed, the line names the field;
+- paid wording in heading or description (betal*, pris/prisen/priser, kr, kroner, `100,-`, *kontingent*, *avgift*,
+  egenandel*, innbetaling, forhåndsbetaling, vipps*, faktura, billett). Spond has no price field, not even on a
+  paid event, so this text rule is the only paid signal;
+- an overlapping Spond event the kid accepted or has not answered;
+- an overlapping timed event in the family iCal (`CALENDAR_URL`), unless it is the calendar copy of the same
+  activity (min-side's `sameEvent`: same title without the kid's name within 15 min, or same category with start
+  and end within 15 min when the title names only this kid). All-day events block only if the title clearly means
+  away (ferie, reise, bortreist, hytte, tur, utenlands, fly, leir);
+- the calendar cannot be read or is not an iCal feed: nothing is accepted, one line per day. One bad calendar
+  event is skipped; RRULE (also date-only UNTIL), EXDATE, DURATION and RECURRENCE-ID are handled.
+
+Setup: `mise run configure:calendar` copies `calendar-feed` from `skjerm`; the key comes from
+`mise run mcp:caller:provision -- spond-autoaccept spond` in `apps/varden`.

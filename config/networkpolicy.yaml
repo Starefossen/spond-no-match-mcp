@@ -64,6 +64,14 @@ spec:
             - port: "443"
               protocol: TCP
 
+    # Family iCal feed for auto_accept conflicts (as skjerm and min-side)
+    - toFQDNs:
+        - matchName: "p142-caldav.icloud.com"
+      toPorts:
+        - ports:
+            - port: "443"
+              protocol: TCP
+
     # Attachment downloads (get_attachment); files at https://spond.com/storage/
     - toFQDNs:
         - matchName: "spond.com"

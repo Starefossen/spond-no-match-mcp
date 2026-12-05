@@ -38,6 +38,14 @@ kubectl create secret generic spond-credentials -n mcp \
 echo "Secret spond-credentials created in mcp namespace."
 '''
 
+[tasks."configure:calendar"]
+description = "Copy Secret calendar-feed from skjerm into mcp (auto_accept conflicts)"
+run = """
+cal=$(kubectl -n skjerm get secret calendar-feed -o jsonpath='{.data.url}')
+printf '%s' "$cal" | base64 -d | kubectl -n mcp create secret generic calendar-feed --from-file=url=/dev/stdin \
+  --dry-run=client -o yaml | kubectl apply -f -
+"""
+
 [tasks.dev]
 description = "Run server locally"
 depends = ["setup"]
