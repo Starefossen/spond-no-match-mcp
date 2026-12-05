@@ -200,7 +200,7 @@ def test_second_move_notifies_again():
 
 def test_unknown_field_notice_names_the_field():
     n = run_plan([event(payment={})])["notify"][0]
-    assert n["key"] == "unknown:E1-payment" and "«payment»" in n["line"]
+    assert n["key"] == "unknown:payment" and "«payment»" in n["line"]
 
 
 @pytest.mark.parametrize(
@@ -219,6 +219,9 @@ def test_unknown_field_notice_names_the_field():
         ("Vippser til kasserer", True),
         ("Faktura sendes", True),
         ("Billetter til kampen", True),
+        ("NOK 200", True),
+        ("200 NOK", True),
+        ("Det koster 50", True),
         ("Ta med nok drikke", False),
         ("Trening som vanlig", False),
         ("Kristiansand-tur", False),
@@ -321,3 +324,15 @@ def test_auto_accept_is_not_an_mcp_tool():
     from server import TOOLS
 
     assert "auto_accept" not in {t["name"] for t in TOOLS}
+
+
+async def test_full_listing_page_fails_instead_of_truncating(calendar):
+    svc = service([event(f"E{i}") for i in range(autoaccept.MAX_EVENTS)])
+    with pytest.raises(ValueError):
+        await autoaccept.run(svc, [])
+    svc.change_response.assert_not_awaited()
+
+
+def test_ical_leading_bom_is_ok():
+    feed = "\ufeff" + CAL.format(vevent("SUMMARY:Ok", "DTSTART:20261209T100000Z", "DURATION:PT1H"))
+    assert titles(feed) == [("Ok", "12-09 10:00", "11:00")]

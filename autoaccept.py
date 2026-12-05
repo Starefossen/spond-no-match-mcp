@@ -24,6 +24,7 @@ logger = logging.getLogger(__name__)
 DAYS = 7
 # Listed further than DAYS so events answered early are in the record before they come into the window.
 LIST_DAYS = 30
+MAX_EVENTS = 200
 
 # Every top-level event field seen in live Spond JSON (193 listed events and a paid event's GET, 2026-12-05). A new
 # field may mean payment or something else we do not understand: fail closed.
@@ -38,7 +39,7 @@ ANSWERED = ("acceptedIds", "declinedIds", "waitinglistIds", "unconfirmedIds")
 # Spond has no price field, not even on a paid event (HAR 2026-12-05), so paid means these words.
 PAID = re.compile(
     r"(?i)(\b(betal\w*|innbetal\w*|forhåndsbetal\w*|vipps\w*|egenandel\w*|\w*kontingent\w*|\w*avgift\w*|pris|prisen|priser"
-    r"|kr|kroner|faktura\w*|billett\w*)\b|\b\d+\s*(kr|nok)\b|\bkr\.?\s*\d|\b\d+,-)"
+    r"|kr|kroner|faktura\w*|billett\w*)\b|\b\d+\s*(kr|nok)\b|\b(kr\.?|nok)\s*\d|\bkoster\s+\d|\b\d+,-)"
 )
 VOLUNTEER = re.compile(r"(?i)(dugnad|kiosk|vakt\b|ryddehjelp|ballhenter|sjåfør|kjøring|frivillig)")
 # An all-day family calendar event blocks only if its title clearly means the family is away.
@@ -98,7 +99,7 @@ def _duration(value: str) -> timedelta:
 def parse_ical(text: str, start: datetime, end: datetime) -> list[CalEvent]:
     """Events overlapping [start, end); RRULE, EXDATE, DURATION and RECURRENCE-ID handled.
     Not an iCal feed raises ValueError (calendar down); one bad event is skipped."""
-    lines = re.sub(r"\r?\n[ \t]", "", text).splitlines()
+    lines = re.sub(r"\r?\n[ \t]", "", text.lstrip("\ufeff")).splitlines()
     if not lines or lines[0].strip() != "BEGIN:VCALENDAR":
         raise ValueError("not an iCal feed")
     raw: list[dict] = []
@@ -299,7 +300,7 @@ def plan(
             continue
         if unknown := sorted(set(ev) - KNOWN_FIELDS):
             field = re.sub(r"[^A-Za-z0-9]", "", unknown[0])[:40] or "x"
-            say(f"unknown:{eid}-{field}", f"{what}: ukjent felt «{field}» i Spond, meld på selv.")
+            say(f"unknown:{field}", f"{what}: ukjent felt «{field}» i Spond, meld på selv.")
             continue
         if PAID.search(text):
             say(f"paid:{eid}", f"{what}: koster trolig penger, meld på selv.")
@@ -358,9 +359,14 @@ async def run(service, known: list[str], dry_run: bool = False) -> dict:
     """POST /api/autoaccept/run: one fresh Spond listing (no cache, so a parent's answer a minute
     ago is seen), the plan, then the accepts by member id."""
     now = datetime.now(UTC)
-    events = await service._client.get_events(min_start=now, max_end=now + timedelta(days=LIST_DAYS), max_events=200)
+    events = await service._client.get_events(
+        min_start=now, max_end=now + timedelta(days=LIST_DAYS), max_events=MAX_EVENTS
+    )
     if not isinstance(events, list) or not all(isinstance(e, dict) for e in events):
         raise ValueError("Spond events answer is not a list")
+    if len(events) >= MAX_EVENTS:
+        # A full page may hide events (and their answers): fail rather than plan on a truncated list.
+        raise ValueError("Spond listing hit max_events")
     cal = await fetch_calendar(os.environ.get("CALENDAR_URL", ""), now, now + timedelta(days=DAYS + 1))
     parents = [p.strip() for p in os.environ.get("PARENT_NAMES", "").split(",") if p.strip()]
     p = plan(events, service._kids, cal, set(known), parents, now)
