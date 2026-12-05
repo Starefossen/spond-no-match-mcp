@@ -131,7 +131,7 @@ async def list_tools() -> list[Tool]:
     return [Tool(**t) for t in TOOLS]
 
 
-WRITE_TOOLS = frozenset({"respond_to_event", "vote_poll"})
+WRITE_TOOLS = frozenset({"respond_to_event", "vote_poll", "auto_accept"})
 # RFC-028: tools only an attested parent in a 1:1 chat may call.
 PARENT_TOOLS = frozenset({"vote_poll"})
 verifier = attest.Verifier(os.environ.get("ATTEST_KEYS", ""))

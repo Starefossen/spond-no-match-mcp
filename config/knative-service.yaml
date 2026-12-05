@@ -64,6 +64,15 @@ spec:
               optional: true
         - name: KIDS_CONFIG
           value: '<!-- FAMILY:KIDS_SPOND -->'
+        # auto_accept (home-uo2z): family iCal for conflicts; without it nothing is accepted.
+        - name: CALENDAR_URL
+          valueFrom:
+            secretKeyRef:
+              name: calendar-feed
+              key: url
+              optional: true
+        - name: PARENT_NAMES
+          value: '<!-- FAMILY:PARENTS_SHORT -->'
         volumeMounts:
         - name: mcp-callers
           mountPath: /var/run/mcp-callers

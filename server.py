@@ -642,6 +642,23 @@ TOOLS = [
         },
     },
     {
+        "name": "auto_accept",
+        "description": (
+            "For autoaccept-watcheren, ikke for samtaler: melder barna på ubesvarte aktiviteter i egne grupper "
+            "de neste 7 dagene og gir linjene foreldrene skal ha. Svarer JSON."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "known": {
+                    "type": "string",
+                    "description": "Kommaseparerte aktivitets-IDer som har vært besvart før (watcherens logg)",
+                },
+                "dry_run": {"type": "boolean", "description": "true = bare plan, ingen påmelding"},
+            },
+        },
+    },
+    {
         "name": "respond_to_event",
         "description": "Svar på en aktivitet — aksepter eller avslå for et familiemedlem.",
         "inputSchema": {
@@ -1558,6 +1575,10 @@ async def handle_tool_call(service: SpondService, name: str, arguments: dict | N
             kid_name=args.get("kid_name", ""),
             from_days=args.get("from_days", 0),
         )
+    elif name == "auto_accept":
+        import autoaccept
+
+        return await autoaccept.run(service, known=str(args.get("known", "")), dry_run=args.get("dry_run") is True)
     elif name == "get_event_details":
         event_id = args.get("event_id", "")
         if not event_id:
